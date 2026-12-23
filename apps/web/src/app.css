@@ -1,0 +1,116 @@
+:root {
+  color-scheme: light;
+  --bg-canvas: #f1f3ef;
+  --bg-surface: #ffffff;
+  --bg-sidebar: #e6eae3;
+  --bg-media: #e8ece5;
+  --border-subtle: #d5dcd1;
+  --text-primary: #1c241e;
+  --text-muted: #5d6a60;
+  --accent: #3d7a5a;
+  --accent-soft: rgba(61, 122, 90, 0.12);
+  --accent-fg: #ffffff;
+  --ok: #2d6a4f;
+  --danger: #dc2626;
+  --shadow-card: 0 10px 28px rgba(28, 36, 30, 0.08);
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --bg-canvas: #121614;
+  --bg-surface: #1a201d;
+  --bg-sidebar: #161b18;
+  --bg-media: #0f1311;
+  --border-subtle: #28332d;
+  --text-primary: #e7ede9;
+  --text-muted: #8ea094;
+  --accent: #68c292;
+  --accent-soft: rgba(104, 194, 146, 0.15);
+  --accent-fg: #0e1410;
+  --ok: #86efac;
+  --danger: #f87171;
+  --shadow-card: 0 12px 32px rgba(0, 0, 0, 0.4);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.tabliau-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(14, 20, 16, 0.56);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 9999;
+  padding: 1.5rem;
+}
+
+.tabliau-modal-card {
+  width: 100%;
+  max-width: 390px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 16px;
+  padding: 1.1rem 1.2rem;
+  box-shadow: var(--shadow-card);
+  display: flex;
+  flex-direction: column;
+  gap: 0.8rem;
+}
+
+.tabliau-modal-card h3 {
+  margin: 0;
+  font-size: 0.98rem;
+}
+
+.tabliau-modal-card input {
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  padding: 0.55rem 0.75rem;
+  font-size: 0.92rem;
+  outline: none;
+}
+
+.tabliau-modal-card input:focus {
+  border-color: var(--accent);
+}
+
+.tabliau-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.5rem;
+}
+
+.tabliau-modal-actions button {
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-primary);
+  border-radius: 10px;
+  padding: 0.45rem 0.9rem;
+  font-size: 0.86rem;
+  cursor: pointer;
+}
+
+.tabliau-modal-actions button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+  font-weight: 600;
+}

@@ -1,0 +1,65 @@
+# Build & transient files
+*.new
+*.upstream
+*.bak
+*.old
+*.swp
+*.kate-swp
+*~
+*.log
+.DS_Store
+
+# Rust build artifacts
+target/
+crates/*/target/
+.cargo/
+
+# Frontend / Node
+node_modules/
+dist/
+.vite/
+.svelte-kit/
+
+# Tauri
+src-tauri/target/
+src-tauri/gen/
+
+# SQLite caches & indexes (reconstructibles depuis les fichiers sur disque)
+*.db
+*.db-shm
+*.db-wal
+
+# Sensitive information
+.env
+.env.local
+secrets.json
+
+# Third-party inspiration repos (nested git clones)
+inspirations/
+
+# Tous les fichiers .md sont ignorés, à l'exception des README et du CHANGELOG
+*.md
+!README.md
+!**/README.md
+!README.*.md
+!**/README.*.md
+!CHANGELOG.md
+!CHANGELOG.en.md
+
+# Brouillons et archives de travail
+tmp/
+
+# Maquettes d'interface (locales, jamais versionnées)
+mockups/
+
+# Builds et prototypes (APK, AAB, installeurs desktop)
+builds/
+prototypes/
+*.apk
+*.aab
+*.AppImage
+*.deb
+*.rpm
+*.dmg
+*.msi
+*.exe

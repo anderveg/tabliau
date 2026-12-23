@@ -1,0 +1,402 @@
+import { invoke } from '@tauri-apps/api/core';
+import type {
+  BlockKind,
+  CreatedPage,
+  CreatedUser,
+  LoginResponse,
+  MeInfo,
+  NodeMeta,
+  PageDoc,
+  SearchHit,
+  ShareEntry,
+  SyncReport,
+  TreeNode,
+  UserPublic,
+  UserRole,
+  VaultInfo,
+} from './types';
+
+const WEB_TOKEN_KEY = 'tabliau.webToken';
+
+export class UnauthorizedError extends Error {
+  constructor(message = 'Authentification requise') {
+    super(message);
+    this.name = 'UnauthorizedError';
+  }
+}
+
+export function getWebToken(): string {
+  if (typeof localStorage === 'undefined') return '';
+  return localStorage.getItem(WEB_TOKEN_KEY) ?? '';
+}
+
+export function setWebToken(token: string): void {
+  if (typeof localStorage === 'undefined') return;
+  const trimmed = token.trim();
+  if (trimmed) {
+    localStorage.setItem(WEB_TOKEN_KEY, trimmed);
+  } else {
+    localStorage.removeItem(WEB_TOKEN_KEY);
+  }
+}
+
+function isTauri(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+function tauriAssetOrigin(): string {
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+  return /Windows|Android/i.test(ua)
+    ? 'http://tabliau-asset.localhost'
+    : 'tabliau-asset://localhost';
+}
+
+async function fetchJson<T>(url: string, init?: RequestInit, timeoutMs = 15_000): Promise<T> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new Error('Hors-ligne : impossible de joindre le serveur');
+  }
+  const headers = new Headers(init?.headers);
+  const token = getWebToken();
+  if (token && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+
+  const controller = new AbortController();
+  const extSignal = init?.signal;
+  const onExtAbort = () => controller.abort();
+  if (extSignal) {
+    if (extSignal.aborted) {
+      controller.abort();
+    } else {
+      extSignal.addEventListener('abort', onExtAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let res: Response;
+  try {
+    res = await fetch(url, { ...init, headers, signal: controller.signal });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      if (extSignal?.aborted) throw err;
+      throw new Error('Délai réseau dépassé');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    extSignal?.removeEventListener('abort', onExtAbort);
+  }
+
+  if (res.status === 401) {
+    throw new UnauthorizedError();
+  }
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try {
+      const data = (await res.json()) as { error?: string };
+      if (data?.error) msg = data.error;
+    } catch {
+      // ignorer si la réponse n'est pas JSON
+    }
+    throw new Error(msg);
+  }
+  if (res.status === 204) {
+    return undefined as T;
+  }
+  return (await res.json()) as T;
+}
+
+export const tabliauApi = {
+  isDesktop(): boolean {
+    return isTauri();
+  },
+
+  isDesktopWindow(): boolean {
+    if (!isTauri()) return false;
+    const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+    return !/Android|iPhone|iPad|iPod/i.test(ua);
+  },
+
+  async listTree(): Promise<TreeNode[]> {
+    if (isTauri()) {
+      return invoke<TreeNode[]>('list_tree');
+    }
+    return fetchJson<TreeNode[]>('/api/tree');
+  },
+
+  async createContainer(parentRel: string | null, title: string): Promise<TreeNode> {
+    if (isTauri()) {
+      return invoke<TreeNode>('create_container', { parentRel, title });
+    }
+    return fetchJson<TreeNode>('/api/containers', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ parent_rel: parentRel, title }),
+    });
+  },
+
+  async createPage(parentRel: string, title: string): Promise<CreatedPage> {
+    if (isTauri()) {
+      return invoke<CreatedPage>('create_page', { parentRel, title });
+    }
+    return fetchJson<CreatedPage>('/api/pages', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ parent_rel: parentRel, title }),
+    });
+  },
+
+  async loadPage(relPath: string): Promise<PageDoc> {
+    if (isTauri()) {
+      return invoke<PageDoc>('load_page', { relPath });
+    }
+    return fetchJson<PageDoc>(`/api/page?path=${encodeURIComponent(relPath)}`);
+  },
+
+  async savePage(relPath: string, doc: PageDoc): Promise<PageDoc> {
+    if (isTauri()) {
+      return invoke<PageDoc>('save_page', { relPath, doc });
+    }
+    return fetchJson<PageDoc>(`/api/page?path=${encodeURIComponent(relPath)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(doc),
+    });
+  },
+
+  async storePageAsset(relPath: string, bytes: Uint8Array, ext: string): Promise<string> {
+    const payload =
+      bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+        ? bytes
+        : bytes.slice();
+    if (isTauri()) {
+      return invoke<string>('store_page_asset', payload, {
+        headers: {
+          'x-tabliau-path': encodeURIComponent(relPath),
+          'x-tabliau-ext': ext,
+        },
+      });
+    }
+    const body = payload.slice();
+    const data = await fetchJson<{ asset: string }>(
+      `/api/assets?path=${encodeURIComponent(relPath)}&ext=${encodeURIComponent(ext)}`,
+      {
+        method: 'POST',
+        body,
+      },
+      60_000,
+    );
+    return data.asset;
+  },
+
+  async resolveAssetUrl(relPath: string, asset: string): Promise<string> {
+    const qs = new URLSearchParams({ path: relPath, asset }).toString();
+    if (isTauri()) {
+      return `${tauriAssetOrigin()}/?${qs}`;
+    }
+    return `/api/assets?${qs}`;
+  },
+
+  async searchPages(query: string, limit = 25, signal?: AbortSignal): Promise<SearchHit[]> {
+    if (isTauri()) {
+      return invoke<SearchHit[]>('search_pages', { query, limit });
+    }
+    return fetchJson<SearchHit[]>(
+      `/api/search?q=${encodeURIComponent(query)}&limit=${encodeURIComponent(String(limit))}`,
+      signal ? { signal } : undefined,
+    );
+  },
+
+  async enrichUrl(relPath: string, url: string): Promise<BlockKind> {
+    if (isTauri()) {
+      return invoke<BlockKind>('enrich_url', { relPath, url });
+    }
+    return fetchJson<BlockKind>('/api/enrich', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: relPath, url }),
+    });
+  },
+
+  async syncWithServer(serverUrl: string, token?: string): Promise<SyncReport> {
+    if (!isTauri()) {
+      throw new Error('La synchronisation bidirectionnelle est réservée au mode Desktop/Mobile');
+    }
+    return invoke<SyncReport>('sync_with_server', {
+      serverUrl,
+      token: token?.trim() ? token.trim() : null,
+    });
+  },
+
+  async setNodeSync(relPath: string, sync: boolean | null): Promise<NodeMeta> {
+    if (isTauri()) {
+      return invoke<NodeMeta>('set_node_sync', { relPath, sync });
+    }
+    return fetchJson<NodeMeta>('/api/node/sync', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: relPath, sync }),
+    });
+  },
+
+  async renameNode(relPath: string, title: string): Promise<void> {
+    if (isTauri()) {
+      await invoke<string>('rename_node', { relPath, title });
+      return;
+    }
+    await fetchJson('/api/node/rename', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: relPath, title }),
+    });
+  },
+
+  async deleteNode(relPath: string): Promise<void> {
+    if (isTauri()) {
+      await invoke('delete_node', { relPath });
+      return;
+    }
+    await fetchJson(`/api/node?path=${encodeURIComponent(relPath)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  async setNodeSharing(relPath: string, sharedWith: ShareEntry[]): Promise<NodeMeta> {
+    if (isTauri()) {
+      return invoke<NodeMeta>('set_node_sharing', { relPath, sharedWith });
+    }
+    return fetchJson<NodeMeta>('/api/node/share', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: relPath, shared_with: sharedWith }),
+    });
+  },
+
+  async getVaultInfo(): Promise<VaultInfo | null> {
+    if (!isTauri()) return null;
+    return invoke<VaultInfo>('get_vault_info');
+  },
+
+  async getMe(): Promise<MeInfo | null> {
+    if (isTauri()) return null;
+    return fetchJson<MeInfo>('/api/me');
+  },
+
+  async listShareableUsers(): Promise<Array<{ username: string; display_name: string }>> {
+    if (isTauri()) return [];
+    return fetchJson<Array<{ username: string; display_name: string }>>('/api/users');
+  },
+
+  async login(username: string, password: string, baseUrl?: string): Promise<LoginResponse> {
+    const cleanBase = baseUrl ? baseUrl.trim().replace(/\/+$/, '') : '';
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15_000);
+    let res: Response;
+    try {
+      res = await fetch(`${cleanBase}/api/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username, password }),
+        signal: controller.signal,
+      });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw new Error('Délai réseau dépassé');
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`;
+      try {
+        const data = (await res.json()) as { error?: string };
+        if (data?.error) msg = data.error;
+      } catch {
+        // ignore
+      }
+      if (res.status === 401) throw new UnauthorizedError(msg);
+      throw new Error(msg);
+    }
+    return (await res.json()) as LoginResponse;
+  },
+
+  async logout(): Promise<void> {
+    const token = getWebToken();
+    if (token && !isTauri()) {
+      try {
+        await fetch('/api/logout', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        });
+      } catch {
+        // best effort
+      }
+    }
+    setWebToken('');
+  },
+
+  async listAdminUsers(): Promise<UserPublic[]> {
+    return fetchJson<UserPublic[]>('/api/admin/users');
+  },
+
+  async createAdminUser(
+    username: string,
+    displayName: string,
+    role: UserRole,
+    password?: string,
+  ): Promise<CreatedUser> {
+    return fetchJson<CreatedUser>('/api/admin/users', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username,
+        display_name: displayName,
+        role,
+        password: password?.trim() ? password : null,
+      }),
+    });
+  },
+
+  async setAdminUserPassword(id: string, password: string): Promise<void> {
+    await fetchJson('/api/admin/users/password', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id, password }),
+    });
+  },
+
+  async deleteAdminUser(id: string): Promise<void> {
+    await fetchJson(`/api/admin/users?id=${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  async gcVaultAssets(): Promise<number> {
+    if (isTauri()) {
+      return invoke<number>('gc_vault_assets');
+    }
+    const data = await fetchJson<{ removed: number }>('/api/admin/gc', {
+      method: 'POST',
+    });
+    return data.removed;
+  },
+};
+
+function randomUlidSuffix(): string {
+  const alphabet = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+  let suffix = '';
+  const bytes = new Uint8Array(10);
+  crypto.getRandomValues(bytes);
+  for (const b of bytes) {
+    suffix += alphabet[b % alphabet.length];
+  }
+  return suffix;
+}
+
+export function generateBlockId(): string {
+  return `b_${randomUlidSuffix()}`;
+}
+
+export function generateEdgeId(): string {
+  return `e_${randomUlidSuffix()}`;
+}

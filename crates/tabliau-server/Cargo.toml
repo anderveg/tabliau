@@ -1,0 +1,21 @@
+[package]
+name = "tabliau-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tabliau-core = { path = "../tabliau-core" }
+axum = "0.8"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "fs", "io-util"] }
+tokio-util = { version = "0.7", features = ["io"] }
+http-body-util = "0.1"
+tower-http = { version = "0.6", features = ["compression-gzip", "compression-br"] }
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+rust-embed = "8"
+
+[dev-dependencies]
+tempfile = "3"
+reqwest.workspace = true

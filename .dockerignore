@@ -1,0 +1,9 @@
+target/
+apps/web/node_modules/
+apps/web/dist/
+.git/
+mockups/
+src-tauri/gen/
+*.md
+!README.md
+!CHANGELOG.md
