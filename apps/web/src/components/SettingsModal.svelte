@@ -1,12 +1,13 @@
 <script lang="ts">
   import { getWebToken, setWebToken, tabliauApi } from '../lib/api';
-  import type { CreatedUser, MeInfo, SettingsTab, SyncReport, UserPublic, UserRole, VaultInfo } from '../lib/types';
+  import type { BlockBarPosition, CreatedUser, MeInfo, SettingsTab, SyncReport, UserPublic, UserRole, VaultInfo } from '../lib/types';
 
   interface Props {
     open: boolean;
     initialTab?: SettingsTab;
     theme: 'light' | 'dark';
     accent: string;
+    blockBarPos: BlockBarPosition;
     me: MeInfo | null;
     syncUrl: string;
     syncToken: string;
@@ -16,6 +17,7 @@
     onClose: () => void;
     onChangeTheme: (next: 'light' | 'dark') => void;
     onChangeAccent: (next: string) => void;
+    onChangeBlockBarPos: (next: BlockBarPosition) => void;
     onRunSync: (url: string, token: string) => void;
     onTokenUpdated: () => void;
   }
@@ -25,6 +27,7 @@
     initialTab = 'colors',
     theme,
     accent,
+    blockBarPos,
     me,
     syncUrl = $bindable(),
     syncToken = $bindable(),
@@ -34,6 +37,7 @@
     onClose,
     onChangeTheme,
     onChangeAccent,
+    onChangeBlockBarPos,
     onRunSync,
     onTokenUpdated,
   }: Props = $props();
@@ -329,6 +333,16 @@
               />
               <button type="button" class="link-btn" onclick={() => onChangeAccent('#3d7a5a')}>Réinitialiser</button>
             </div>
+          </div>
+
+          <div class="field-group">
+            <span class="field-label">Barre d'actions du bloc sélectionné</span>
+            <div class="seg-row">
+              <button type="button" class={blockBarPos === 'top' ? 'active' : undefined} onclick={() => onChangeBlockBarPos('top')}>↑ En haut</button>
+              <button type="button" class={blockBarPos === 'bottom' ? 'active' : undefined} onclick={() => onChangeBlockBarPos('bottom')}>↓ En bas</button>
+              <button type="button" class={blockBarPos === 'off' ? 'active' : undefined} onclick={() => onChangeBlockBarPos('off')}>Masquée</button>
+            </div>
+            <p class="hint">Astuce tactile : un appui long immobile dans un bloc permet de déplacer la toile même en mode zoomé.</p>
           </div>
         {:else if activeTab === 'local'}
           <div class="info-box">

@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core';
+import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import type {
   BlockKind,
   CreatedPage,
@@ -44,11 +44,17 @@ function isTauri(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
 
-function tauriAssetOrigin(): string {
-  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
-  return /Windows|Android/i.test(ua)
-    ? 'http://tabliau-asset.localhost'
-    : 'tabliau-asset://localhost';
+function isAndroid(): boolean {
+  return typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent);
+}
+
+function uint8ToBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x8000;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    parts.push(String.fromCharCode(...bytes.subarray(i, i + chunkSize)));
+  }
+  return btoa(parts.join(''));
 }
 
 async function fetchJson<T>(url: string, init?: RequestInit, timeoutMs = 15_000): Promise<T> {
@@ -169,6 +175,13 @@ export const tabliauApi = {
         ? bytes
         : bytes.slice();
     if (isTauri()) {
+      if (isAndroid()) {
+        return invoke<string>('store_page_asset', {
+          relPath,
+          ext,
+          dataBase64: uint8ToBase64(payload),
+        });
+      }
       return invoke<string>('store_page_asset', payload, {
         headers: {
           'x-tabliau-path': encodeURIComponent(relPath),
@@ -191,7 +204,8 @@ export const tabliauApi = {
   async resolveAssetUrl(relPath: string, asset: string): Promise<string> {
     const qs = new URLSearchParams({ path: relPath, asset }).toString();
     if (isTauri()) {
-      return `${tauriAssetOrigin()}/?${qs}`;
+      const base = convertFileSrc('', 'tabliau-asset').replace(/\/+$/, '');
+      return `${base}/?${qs}`;
     }
     return `/api/assets?${qs}`;
   },

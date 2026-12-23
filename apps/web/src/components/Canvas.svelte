@@ -5,7 +5,7 @@
   import VideoBlock from './VideoBlock.svelte';
   import { generateBlockId, generateEdgeId, tabliauApi } from '../lib/api';
   import { renderPdfThumbnail } from '../lib/pdfThumb';
-  import type { CanvasBlock, CanvasEdge, PageDoc, Viewport } from '../lib/types';
+  import type { BlockBarPosition, CanvasBlock, CanvasEdge, PageDoc, Viewport } from '../lib/types';
 
   type TextBlockComponent = typeof import('./TextBlock.svelte').default;
   let TextBlockComp = $state<TextBlockComponent | null>(null);
@@ -31,13 +31,14 @@
   interface Props {
     pagePath: string;
     doc: PageDoc;
+    blockBarPos?: BlockBarPosition;
     onChangeDoc: (next: PageDoc) => void;
     onOpenLightbox: (src: string, alt: string) => void;
     onOpenPdf: (src: string, title: string) => void;
     onError?: (msg: string) => void;
   }
 
-  let { pagePath, doc, onChangeDoc, onOpenLightbox, onOpenPdf, onError }: Props = $props();
+  let { pagePath, doc, blockBarPos = 'top', onChangeDoc, onOpenLightbox, onOpenPdf, onError }: Props = $props();
 
   let stageEl: HTMLDivElement | undefined = $state();
   let fileInputEl: HTMLInputElement | undefined = $state();
@@ -50,6 +51,8 @@
   let edgeLabelInputEl = $state<HTMLInputElement | undefined>(undefined);
   let spaceHeld = $state(false);
   let panning = $state(false);
+  let longPressPanning = $state(false);
+  const selectedBlock = $derived(selectedId ? (doc.canvas.blocks[selectedId] ?? null) : null);
   let urlDialogOpen = $state(false);
   let urlInput = $state('');
   let urlError = $state<string | null>(null);
@@ -443,9 +446,23 @@
     }
     const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
     const isVideo = file.type.startsWith('video/');
+    const mimeExtMap: Record<string, string> = {
+      'image/jpeg': 'jpg',
+      'image/jpg': 'jpg',
+      'image/png': 'png',
+      'image/webp': 'webp',
+      'image/gif': 'gif',
+      'image/avif': 'avif',
+      'image/x-icon': 'ico',
+      'video/mp4': 'mp4',
+      'video/webm': 'webm',
+      'video/ogg': 'ogg',
+      'application/pdf': 'pdf',
+    };
+    const nameExt = file.name.includes('.') ? file.name.split('.').pop()?.toLowerCase() : undefined;
     const ext = isPdf
       ? 'pdf'
-      : file.name.split('.').pop() || file.type.split('/').pop() || (isVideo ? 'mp4' : 'png');
+      : mimeExtMap[file.type.toLowerCase()] || nameExt || (isVideo ? 'mp4' : 'png');
     const buf = new Uint8Array(await file.arrayBuffer());
     const asset = await tabliauApi.storePageAsset(pagePath, buf, ext);
     if (isPdf) {
@@ -533,18 +550,154 @@
   }
 
   let activePanCleanup: (() => void) | null = null;
+  let longPressCleanup: (() => void) | null = null;
 
   $effect(() => {
     return () => {
       activePanCleanup?.();
       activePanCleanup = null;
+      longPressCleanup?.();
+      longPressCleanup = null;
     };
   });
+
+  function centerOnBlock(id: string) {
+    const blk = doc.canvas.blocks[id];
+    if (!blk || !stageEl) return;
+    const rect = stageEl.getBoundingClientRect();
+    const targetZoom = Math.min(viewport.zoom, 1);
+    const bw = blk.w;
+    const bh = blk.h ?? 180;
+    const nextX = Math.round(rect.width / 2 - (blk.x + bw / 2) * targetZoom);
+    const nextY = Math.round(rect.height / 2 - (blk.y + bh / 2) * targetZoom);
+    updateViewport(nextX, nextY, targetZoom);
+  }
+
+  function blockTypeLabel(blk: CanvasBlock): string {
+    switch (blk.type) {
+      case 'text':
+        return 'Texte';
+      case 'image':
+        return 'Image';
+      case 'bookmark':
+        return 'Lien';
+      case 'video':
+        return 'Vidéo';
+      case 'pdf':
+        return 'PDF';
+    }
+  }
+
+  async function openSelectedImage(blk: CanvasBlock) {
+    if (blk.type !== 'image') return;
+    const src = await tabliauApi.resolveAssetUrl(pagePath, blk.asset);
+    onOpenLightbox(src, blk.alt ?? 'Image');
+  }
+
+  async function openSelectedPdf(blk: CanvasBlock) {
+    if (blk.type !== 'pdf') return;
+    const src = await tabliauApi.resolveAssetUrl(pagePath, blk.asset);
+    onOpenPdf(src, blk.title ?? 'Document.pdf');
+  }
+
+  function startTouchLongPressPan(event: PointerEvent) {
+    const targetEl = event.target as HTMLElement | null;
+    if (targetEl?.closest('button, input, textarea, select, a, .block-action-bar, .floating-controls')) {
+      return;
+    }
+    longPressCleanup?.();
+    const pointerId = event.pointerId;
+    const sx = event.clientX;
+    const sy = event.clientY;
+    const ox = viewport.x;
+    const oy = viewport.y;
+    let active = false;
+    let moved = false;
+    let rafId: number | null = null;
+    let latestVp: Viewport | null = null;
+
+    const flushFrame = () => {
+      rafId = null;
+      if (latestVp) {
+        liveVp = latestVp;
+        latestVp = null;
+      }
+    };
+
+    const timer = setTimeout(() => {
+      if (activePointers.size > 0) return;
+      active = true;
+      longPressPanning = true;
+      panning = true;
+      navigator.vibrate?.(18);
+      (document.activeElement as HTMLElement | null)?.blur?.();
+      window.getSelection()?.removeAllRanges();
+    }, 420);
+
+    const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      const dx = ev.clientX - sx;
+      const dy = ev.clientY - sy;
+      if (!active) {
+        if (Math.hypot(dx, dy) > 10 || activePointers.size > 0) {
+          cleanup();
+        }
+        return;
+      }
+      moved = true;
+      latestVp = {
+        x: Math.round(ox + dx),
+        y: Math.round(oy + dy),
+        zoom: viewport.zoom,
+      };
+      if (rafId === null) rafId = requestAnimationFrame(flushFrame);
+    };
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      rafId = null;
+      if (active) {
+        panning = false;
+        longPressPanning = false;
+      }
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onEnd);
+      window.removeEventListener('pointercancel', onEnd);
+      longPressCleanup = null;
+    };
+
+    const onEnd = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      const wasActive = active;
+      if (wasActive && latestVp) {
+        liveVp = latestVp;
+        latestVp = null;
+      }
+      cleanup();
+      if (wasActive && moved) {
+        commitLiveViewport();
+      } else if (wasActive) {
+        liveVp = null;
+      }
+    };
+
+    longPressCleanup = cleanup;
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onEnd);
+    window.addEventListener('pointercancel', onEnd);
+  }
 
   function handleStagePointerDown(event: PointerEvent) {
     const onBg = event.target === stageEl || (event.target as HTMLElement)?.dataset?.canvasLayer === 'true';
     const trackTouch = event.pointerType === 'touch' && (onBg || activePointers.size > 0);
-    if (!onBg && !trackTouch && event.button !== 1 && !spaceHeld) return;
+    if (!onBg && !trackTouch && event.button !== 1 && !spaceHeld) {
+      if (event.pointerType === 'touch' && activePointers.size === 0) {
+        startTouchLongPressPan(event);
+      }
+      return;
+    }
+    longPressCleanup?.();
 
     if (trackTouch) {
       activePointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
@@ -993,7 +1146,11 @@
     {/each}
   </div>
 
-  {#if connectMode}
+  {#if longPressPanning}
+    <div class="mode-banner" role="status">
+      <span>Déplacement de la toile — glissez puis relâchez</span>
+    </div>
+  {:else if connectMode}
     <div class="mode-banner" role="status">
       <span>{connectFromId ? 'Touchez ou cliquez sur le bloc cible pour tracer la flèche' : 'Touchez ou cliquez sur le bloc de départ'}</span>
       <button type="button" onclick={cancelConnect}>Annuler</button>
@@ -1008,6 +1165,25 @@
       </button>
       <button type="button" onclick={() => reverseEdge(selectedEdge.id)}>⇄ Inverser</button>
       <button type="button" class="danger" onclick={() => deleteEdge(selectedEdge.id)}>Supprimer</button>
+    </div>
+  {:else if blockBarPos !== 'off' && selectedId && selectedBlock}
+    <div
+      class={['block-action-bar', blockBarPos === 'bottom' ? 'pos-bottom' : 'pos-top']}
+      role="toolbar"
+      aria-label="Actions sur le bloc sélectionné"
+    >
+      <span class="bar-label">{blockTypeLabel(selectedBlock)}</span>
+      <button type="button" onclick={() => selectedId && startConnectFrom(selectedId)}>↗ Flèche</button>
+      {#if selectedBlock.type === 'image'}
+        <button type="button" onclick={() => void openSelectedImage(selectedBlock)}>⤢ Agrandir</button>
+      {:else if selectedBlock.type === 'pdf'}
+        <button type="button" onclick={() => void openSelectedPdf(selectedBlock)}>⤢ Ouvrir</button>
+      {:else if selectedBlock.type === 'bookmark' && selectedBlock.url}
+        <button type="button" onclick={() => selectedId && selectedBlock.type === 'bookmark' && void refreshBookmark(selectedId, selectedBlock.url)}>↻ Actualiser</button>
+      {/if}
+      <button type="button" onclick={() => selectedId && centerOnBlock(selectedId)}>◎ Recentrer</button>
+      <button type="button" class="danger" onclick={() => selectedId && deleteBlock(selectedId)}>Supprimer</button>
+      <button type="button" aria-label="Fermer la barre du bloc" onclick={() => (selectedId = null)}>✕</button>
     </div>
   {/if}
 
@@ -1194,9 +1370,57 @@
     cursor: pointer;
   }
 
-  .mode-banner button.danger {
+  .mode-banner button.danger,
+  .block-action-bar button.danger {
     color: var(--danger);
     border-color: var(--danger);
+  }
+
+  .block-action-bar {
+    position: absolute;
+    left: 50%;
+    transform: translateX(-50%);
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    padding: 0.38rem 0.65rem;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: 999px;
+    box-shadow: var(--shadow-card);
+    font-size: 0.78rem;
+    z-index: 20;
+    max-width: calc(100vw - 1.5rem);
+    overflow-x: auto;
+    white-space: nowrap;
+  }
+
+  .block-action-bar.pos-top {
+    top: 0.75rem;
+  }
+
+  .block-action-bar.pos-bottom {
+    bottom: calc(max(1rem, env(safe-area-inset-bottom)) + 3.4rem);
+  }
+
+  .block-action-bar .bar-label {
+    font-size: 0.7rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-muted);
+    padding: 0 0.25rem;
+  }
+
+  .block-action-bar button {
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-canvas);
+    color: var(--text-primary);
+    border-radius: 999px;
+    padding: 0.24rem 0.58rem;
+    font-size: 0.75rem;
+    cursor: pointer;
+    flex-shrink: 0;
   }
 
   .floating-controls {

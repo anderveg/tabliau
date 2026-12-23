@@ -4,7 +4,7 @@
   import SettingsModal from './components/SettingsModal.svelte';
   import Sidebar from './components/Sidebar.svelte';
   import { getWebToken, setWebToken, UnauthorizedError, tabliauApi } from './lib/api';
-  import type { MeInfo, PageDoc, SettingsTab, ShareAccess, ShareEntry, SyncReport, TreeNode } from './lib/types';
+  import type { BlockBarPosition, MeInfo, PageDoc, SettingsTab, ShareAccess, ShareEntry, SyncReport, TreeNode } from './lib/types';
 
   type SaveStatus = 'saved' | 'saving' | 'error';
 
@@ -35,6 +35,14 @@
     return `rgba(${r}, ${g}, ${b}, ${alpha})`;
   }
 
+  function initialBlockBarPos(): BlockBarPosition {
+    if (typeof localStorage !== 'undefined') {
+      const saved = localStorage.getItem('tabliau.blockBarPos');
+      if (saved === 'top' || saved === 'bottom' || saved === 'off') return saved;
+    }
+    return 'top';
+  }
+
   let tree = $state<TreeNode[]>([]);
   let activePath = $state<string | null>(null);
   let activeDoc = $state<PageDoc | null>(null);
@@ -42,6 +50,7 @@
   let mobileDrawerOpen = $state(false);
   let theme = $state<'light' | 'dark'>(initialTheme());
   let accent = $state<string>(initialAccent());
+  let blockBarPos = $state<BlockBarPosition>(initialBlockBarPos());
   let me = $state<MeInfo | null>(null);
   let saveStatus = $state<SaveStatus>('saved');
   let errorMsg = $state<string | null>(null);
@@ -94,6 +103,7 @@
     if (typeof localStorage !== 'undefined') {
       localStorage.setItem('tabliau.theme', theme);
       localStorage.setItem('tabliau.accent', accent);
+      localStorage.setItem('tabliau.blockBarPos', blockBarPos);
     }
     if (tabliauApi.isDesktopWindow()) {
       void import('@tauri-apps/api/window')
@@ -615,6 +625,7 @@
       <Canvas
         pagePath={activePath}
         doc={activeDoc}
+        {blockBarPos}
         onChangeDoc={(next) => handleDocChange(next, false)}
         onOpenLightbox={(src, alt) => (lightbox = { src, alt })}
         onOpenPdf={(src, title) => (pdfViewer = { src, title })}
@@ -799,6 +810,8 @@
   onClose={() => (settingsOpen = false)}
   onChangeTheme={(next) => (theme = next)}
   onChangeAccent={(next) => (accent = next)}
+  {blockBarPos}
+  onChangeBlockBarPos={(pos) => (blockBarPos = pos)}
   onRunSync={(_url, _tok) => {
     void runSync();
   }}

@@ -4,6 +4,19 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## [Non publié]
 
+## [0.1.1.0] - 2026-12-23
+
+### Ajouté
+- **Navigation tactile & barre d'actions du bloc sélectionné (`apps/web`)** :
+  - Appui long immobile (~420 ms) à l'intérieur d'un bloc zoomé pour déplacer spatialement la toile sur Android/tactile (avec retour haptique si supporté).
+  - Barre flottante temporaire d'actions pour le bloc actif (`↗ Flèche`, `⤢ Agrandir` / `Ouvrir`, `↻ Actualiser`, `◎ Recentrer`, `Supprimer`, fermer) configurable dans **Réglages → Couleurs** (`En haut`, `En bas` ou `Masquée`).
+
+### Corrigé
+- **Médias sur Android (`src-tauri`, `apps/web`)** :
+  - Support de `InvokeBody::Json` (`base64`) dans `store_page_asset` pour contourner la désactivation de l'IPC binaire par Tauri v2 sur Android (`+ Média` fonctionnel après sélection).
+  - Résolution des URLs d'assets via `convertFileSrc('', 'tabliau-asset')` (schéma HTTPS en release Android) et ajout de `Access-Control-Allow-Origin: *` sur le protocole `tabliau-asset`.
+  - Détection d'extension prioritaire via le type MIME dans `ingestMediaFile` pour les fichiers Android `content://` sans extension dans leur nom.
+
 ## [0.1.0.1] - 2026-12-23
 
 ### Corrigé

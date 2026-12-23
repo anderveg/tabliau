@@ -152,31 +152,77 @@ async fn save_page(
 
 
 #[tauri::command]
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\r' | b'\n' | b' ' | b'\t' => continue,
+            _ => return Err("base64 invalide".to_string()),
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            buf &= (1 << bits) - 1;
+        }
+    }
+    Ok(out)
+}
+
+#[tauri::command]
 async fn store_page_asset(
     state: State<'_, TauriState>,
     request: tauri::ipc::Request<'_>,
 ) -> Result<String, String> {
-    let bytes = match request.body() {
+    let (rel_path, ext, bytes) = match request.body() {
         tauri::ipc::InvokeBody::Raw(data) => {
             if data.len() > MAX_TAURI_ASSET_BYTES {
                 return Err("fichier trop volumineux (limite 100 Mo)".to_string());
             }
-            data.clone()
+            let rel_raw = request
+                .headers()
+                .get("x-tabliau-path")
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| "en-tête x-tabliau-path manquant".to_string())?;
+            let rel_path = decode_query_value(rel_raw);
+            let ext = request
+                .headers()
+                .get("x-tabliau-ext")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("bin")
+                .to_string();
+            (rel_path, ext, data.clone())
         }
-        tauri::ipc::InvokeBody::Json(_) => return Err("corps binaire attendu".to_string()),
+        tauri::ipc::InvokeBody::Json(val) => {
+            let rel_path = val
+                .get("relPath")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "champ relPath manquant".to_string())?
+                .to_string();
+            let ext = val
+                .get("ext")
+                .and_then(|v| v.as_str())
+                .unwrap_or("bin")
+                .to_string();
+            let b64 = val
+                .get("dataBase64")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "champ dataBase64 manquant".to_string())?;
+            let decoded = decode_base64(b64)?;
+            if decoded.len() > MAX_TAURI_ASSET_BYTES {
+                return Err("fichier trop volumineux (limite 100 Mo)".to_string());
+            }
+            (rel_path, ext, decoded)
+        }
     };
-    let rel_raw = request
-        .headers()
-        .get("x-tabliau-path")
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| "en-tête x-tabliau-path manquant".to_string())?;
-    let rel_path = decode_query_value(rel_raw);
-    let ext = request
-        .headers()
-        .get("x-tabliau-ext")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("bin")
-        .to_string();
 
     let vault = state.vault.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -427,6 +473,7 @@ pub fn run() {
                         .header(header::CONTENT_LENGTH, buf.len().to_string())
                         .header("x-content-type-options", "nosniff")
                         .header(header::CONTENT_SECURITY_POLICY, csp)
+                        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
                         .header(
                             header::CONTENT_RANGE,
                             format!("bytes {start}-{actual_end}/{total}"),
@@ -465,6 +512,7 @@ pub fn run() {
                 .header(header::CONTENT_LENGTH, bytes.len().to_string())
                 .header("x-content-type-options", "nosniff")
                 .header(header::CONTENT_SECURITY_POLICY, csp)
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
                 .body(bytes)
                 .unwrap()
         })

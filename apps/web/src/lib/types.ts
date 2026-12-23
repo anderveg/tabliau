@@ -37,6 +37,8 @@ export interface MeInfo {
 
 export type SettingsTab = 'colors' | 'local' | 'server' | 'admin';
 
+export type BlockBarPosition = 'top' | 'bottom' | 'off';
+
 export interface VaultInfo {
   vault_path: string;
   vault_id: string;
