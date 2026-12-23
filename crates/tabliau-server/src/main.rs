@@ -274,7 +274,9 @@ async fn auth_middleware(
                     state.was_auth_active.store(true, Ordering::Relaxed);
                     return (
                         StatusCode::SERVICE_UNAVAILABLE,
-                        Json(serde_json::json!({ "error": "configuration utilisateurs manquante" })),
+                        Json(serde_json::json!({
+                            "error": "configuration utilisateurs manquante : redémarrez avec TABLIAU_TOKEN=<secret> puis créez un compte administrateur via /api/admin/users"
+                        })),
                     )
                         .into_response();
                 }
@@ -1768,6 +1770,14 @@ async fn main() {
     let initial_auth_active = is_auth_initialized(&vault)
         || matches!(load_users_checked(&vault), UsersLoadState::Loaded(u) if !u.is_empty())
         || vault.has_acl_metadata();
+    if initial_auth_active
+        && matches!(load_users_checked(&vault), UsersLoadState::Absent)
+        && token.is_none()
+    {
+        eprintln!(
+            "tabliau-server : coffre verrouillé sans .tabliau/users.json ni TABLIAU_TOKEN. Pour récupérer l'accès, redémarrez avec TABLIAU_TOKEN=<secret> puis créez un administrateur via /api/admin/users."
+        );
+    }
 
     let state = AppState {
         vault,
@@ -1953,9 +1963,11 @@ mod tests {
 
     #[tokio::test]
     async fn sync_rejects_mismatched_nonempty_vaults_and_syncs_matching_ones() {
-        let (base, _tmp, _server_vault) = spawn_test_server(Some("tok")).await;
+        let (base, _tmp, server_vault) = spawn_test_server(Some("tok")).await;
+        let snb = server_vault.create_container(None, "Serveur").unwrap();
+        server_vault.create_page(&snb.rel_path, "Existante").unwrap();
 
-        // Un coffre local vide adopte le vault_id distant et récupère le contenu de départ
+        // Un coffre local vide adopte le vault_id distant et récupère le contenu de départ + serveur
         let local_tmp = tempdir().unwrap();
         let local_vault = Vault::open_or_init(local_tmp.path()).unwrap();
         let report = sync_with_remote(&local_vault, &base, Some("tok"))
@@ -1963,7 +1975,7 @@ mod tests {
             .unwrap();
         assert!(report.downloaded > 0);
 
-        // Un autre coffre non vide avec un vault_id différent doit être rejeté
+        // Un autre coffre non vide (avec contenu utilisateur) et un vault_id différent doit être rejeté
         let other_tmp = tempdir().unwrap();
         let other_vault = Vault::open_or_init(other_tmp.path()).unwrap();
         let nb = other_vault.create_container(None, "Autre").unwrap();
@@ -3208,8 +3220,17 @@ mod tests {
 
     #[tokio::test]
     async fn sync_pairs_starter_vaults_and_search_paginates_past_private_hits() {
-        // B-35 : deux coffres initialisés tous deux via ensure_starter_content peuvent s'appairer
+        // B-35 / B-47 : starter local -> serveur avec starter modifié ne doit pas écraser le serveur
         let (base, _remote_dir, remote_vault) = spawn_test_server(Some("admin-tok")).await;
+        let mut srv_doc = remote_vault.load_page("bienvenue/premiere-toile").unwrap();
+        let first_block_id = srv_doc.canvas.blocks.keys().next().unwrap().clone();
+        srv_doc
+            .markdown_blocks
+            .insert(first_block_id, "ContenuServeurModifie".to_string());
+        remote_vault
+            .save_page("bienvenue/premiere-toile", &mut srv_doc)
+            .unwrap();
+
         let local_dir = tempdir().unwrap();
         let local_vault = Vault::open_or_init(local_dir.path()).unwrap();
         let mut local_idx = SearchIndex::open(&local_vault.index_db_path()).unwrap();
@@ -3222,7 +3243,28 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(local_vault.read_vault_meta().unwrap().id, remote_id);
-        assert!(report.uploaded + report.downloaded <= 4);
+        assert_eq!(report.uploaded, 0);
+        assert!(report.downloaded >= 1);
+        let srv_after = remote_vault.load_page("bienvenue/premiere-toile").unwrap();
+        assert!(srv_after
+            .markdown_blocks
+            .values()
+            .any(|v| v.contains("ContenuServeurModifie")));
+
+        // B-47 : coffre local existant (contenu utilisateur) -> serveur neuf (starter seul) s'appaire et pousse
+        let (fresh_base, _fresh_dir, fresh_vault) = spawn_test_server(Some("admin-tok")).await;
+        let existing_dir = tempdir().unwrap();
+        let existing_vault = Vault::open_or_init(existing_dir.path()).unwrap();
+        let nb = existing_vault.create_container(None, "MesNotes").unwrap();
+        existing_vault.create_page(&nb.rel_path, "Locale").unwrap();
+        let existing_report = sync_with_remote(&existing_vault, &fresh_base, Some("admin-tok"))
+            .await
+            .unwrap();
+        assert_eq!(
+            existing_vault.read_vault_meta().unwrap().id,
+            fresh_vault.read_vault_meta().unwrap().id
+        );
+        assert!(existing_report.uploaded > 0);
 
         // B-37 : la recherche non-admin pagine au-delà d'un lot de 500 hits privés
         let client = reqwest::Client::new();

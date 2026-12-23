@@ -32,11 +32,20 @@ Utilitaire de prise de notes *local-first*, open-source et auto-hébergeable, in
 cd apps/web && npm install && npm run build && cd ../..
 TABLIAU_HOST=0.0.0.0 TABLIAU_PORT=3030 cargo run --release -p tabliau-server
 
-# Ou via Docker Compose (avec HEALTHCHECK sur /api/health)
+# Ou via Docker Compose (lié à 127.0.0.1:3030 par défaut, avec HEALTHCHECK sur /api/health)
 docker compose up -d
 ```
 
-Variables d'environnement : `TABLIAU_VAULT`, `TABLIAU_HOST`, `TABLIAU_PORT`, `TABLIAU_TOKEN` (jeton Bearer optionnel).
+Variables d'environnement :
+- `TABLIAU_VAULT` : chemin du coffre sur disque.
+- `TABLIAU_HOST`, `TABLIAU_PORT` : adresse et port d'écoute (`127.0.0.1:3030` par défaut).
+- `TABLIAU_TOKEN` : jeton Bearer administrateur (indispensable avant toute exposition réseau).
+- `TABLIAU_COOKIE_SECURE` : mettre à `1` derrière un reverse proxy HTTPS si `X-Forwarded-Proto: https` n'est pas transmis.
+
+### Sécurité & exploitation
+- **Premier démarrage sécurisé** : avant d'exposer le serveur sur le réseau, définissez `TABLIAU_TOKEN`, créez votre premier compte administrateur via l'onglet **Admin** (ou `POST /api/admin/users`), puis connectez-vous avec votre nom d'utilisateur et mot de passe.
+- **Restauration d'un coffre sans `.tabliau/`** : si vous importez des notes sans le dossier caché `.tabliau/`, le serveur démarre verrouillé (`503`) par sécurité. Redémarrez avec `TABLIAU_TOKEN=<secret>` pour réouvrir l'administration et recréer les utilisateurs.
+- **Périmètre PWA** : le Service Worker (`tabliau-pwa-v5`) met en cache uniquement la coquille applicative et ses ressources statiques ; aucune réponse `/api/*` n'est stockée dans le cache PWA pour préserver l'isolation multi-utilisateurs (le mode hors-ligne complet est assuré par Desktop et Android).
 
 ## Tests & vérifications
 

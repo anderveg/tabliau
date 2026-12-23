@@ -3,13 +3,16 @@ services:
     build: .
     init: true
     ports:
-      - "3030:3030"
+      # Lié à localhost par défaut pour éviter une exposition anonyme avant configuration de l'admin.
+      - "127.0.0.1:3030:3030"
     environment:
       TABLIAU_HOST: 0.0.0.0
       TABLIAU_PORT: 3030
       TABLIAU_VAULT: /data
-      # Recommandé dès que le serveur est accessible sur le réseau :
+      # Obligatoire avant toute exposition réseau (ou création du 1er admin) :
       # TABLIAU_TOKEN: change-me
+      # Activer derrière un reverse proxy TLS (HTTPS) si X-Forwarded-Proto n'est pas transmis :
+      # TABLIAU_COOKIE_SECURE: "1"
     volumes:
       - tabliau-data:/data
     restart: unless-stopped

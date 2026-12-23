@@ -322,11 +322,11 @@ export const tabliauApi = {
 
   async logout(): Promise<void> {
     const token = getWebToken();
-    if (token && !isTauri()) {
+    if (!isTauri()) {
       try {
         await fetch('/api/logout', {
           method: 'POST',
-          headers: { Authorization: `Bearer ${token}` },
+          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
         });
       } catch {
         // best effort

@@ -4,6 +4,14 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## [Non publié]
 
+## [0.1.0.1] - 2026-12-23
+
+### Corrigé
+- **Synchronisation (`B-47`)** : appairage symétrique entre un coffre local existant et un serveur neuf (starter seul) ; lors de l'appairage d'un poste neuf (starter seul) vers un serveur existant, le starter local n'écrase plus le contenu serveur.
+- **Récupération coffre sans `.tabliau/` (`B-48`)** : message explicite au démarrage et dans l'erreur HTTP `503` guidant vers le déblocage via `TABLIAU_TOKEN`.
+- **Docker & documentation (`B-49`, `B-50`, `B-45`)** : `docker-compose.yml` lié par défaut à `127.0.0.1:3030`, documentation de `TABLIAU_COOKIE_SECURE` / `X-Forwarded-Proto`, procédure de premier démarrage / récupération et périmètre PWA dans `README.md`.
+- **Déconnexion Web (`B-50`)** : `api.logout()` appelle `POST /api/logout` même en absence de jeton Bearer dans `localStorage` afin de purger le cookie `HttpOnly`.
+
 ## [0.1.0.0] - 2026-12-23
 
 ### Corrigé & Sécurisé (Suite à l'audit 2026-12-23 — passes 1, 2 et 3)

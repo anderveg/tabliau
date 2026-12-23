@@ -401,11 +401,13 @@ pub async fn sync_with_remote(
         .map_err(|e| TabliauError::InvalidFormat(format!("manifeste distant invalide : {e}")))?;
 
     let vault_for_manifest = vault.clone();
-    let local_manifest = tokio::task::spawn_blocking(move || build_manifest(&vault_for_manifest))
+    let mut local_manifest = tokio::task::spawn_blocking(move || build_manifest(&vault_for_manifest))
         .await
         .map_err(|e| TabliauError::InvalidFormat(format!("manifeste interrompu : {e}")))??;
     if local_manifest.vault_id != remote_manifest.vault_id {
-        if is_starter_only_manifest(&local_manifest) || remote_manifest.files.is_empty() {
+        let local_starter = is_starter_only_manifest(&local_manifest);
+        let remote_starter = is_starter_only_manifest(&remote_manifest);
+        if local_starter || remote_starter {
             if let Ok(mut meta) = vault.read_vault_meta() {
                 meta.id = remote_manifest.vault_id.clone();
                 if let Ok(toml_str) = toml::to_string_pretty(&meta) {
@@ -414,6 +416,9 @@ pub async fn sync_with_remote(
                         toml_str.as_bytes(),
                     );
                 }
+            }
+            if local_starter && !remote_manifest.files.is_empty() {
+                local_manifest.files.clear();
             }
         } else {
             return Err(TabliauError::InvalidFormat(
