@@ -18,6 +18,7 @@
     onShareNode: (node: TreeNode) => void;
     onRenameNode: (node: TreeNode) => void;
     onDeleteNode: (node: TreeNode) => void;
+    onExportNode: (node: TreeNode) => void;
   }
 
   let {
@@ -35,6 +36,7 @@
     onShareNode,
     onRenameNode,
     onDeleteNode,
+    onExportNode,
   }: Props = $props();
 
   let query = $state('');
@@ -191,6 +193,7 @@
               {onShareNode}
               {onRenameNode}
               {onDeleteNode}
+              {onExportNode}
             />
           {/each}
         </div>

@@ -111,6 +111,27 @@
     };
   }
 
+  function handleResizeKeydown(event: KeyboardEvent) {
+    const step = event.shiftKey ? 32 : 16;
+    let nextW = w;
+    let nextH = h ?? 240;
+    if (event.key === 'ArrowLeft') {
+      nextW = Math.max(200, w - step);
+    } else if (event.key === 'ArrowRight') {
+      nextW = Math.min(1800, w + step);
+    } else if (resizeMode === 'both' && event.key === 'ArrowUp') {
+      nextH = Math.max(120, nextH - step);
+    } else if (resizeMode === 'both' && event.key === 'ArrowDown') {
+      nextH = Math.min(1800, nextH + step);
+    } else {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    onResize(id, nextW, resizeMode === 'both' ? nextH : null);
+    onCommit?.();
+  }
+
   function startDrag(event: PointerEvent) {
     const origX = x;
     const origY = y;
@@ -167,10 +188,15 @@
 
   <div
     class={resizeMode === 'both' ? 'resize-corner' : 'resize-edge'}
-    role="separator"
+    role="slider"
+    tabindex="0"
+    aria-valuemin={200}
+    aria-valuemax={1800}
+    aria-valuenow={Math.round(w)}
     aria-orientation={resizeMode === 'both' ? undefined : 'vertical'}
     aria-label={`Redimensionner ${label}`}
     onpointerdown={startResize}
+    onkeydown={handleResizeKeydown}
   ></div>
 </article>
 

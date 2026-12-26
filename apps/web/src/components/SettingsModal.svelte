@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { getWebToken, setWebToken, tabliauApi } from '../lib/api';
+  import { getWebToken, isSafeCredentialUrl, setWebToken, tabliauApi } from '../lib/api';
+  import { focusTrap } from '../lib/focusTrap';
   import type { BlockBarPosition, CreatedUser, MeInfo, SettingsTab, SyncReport, UserPublic, UserRole, VaultInfo } from '../lib/types';
 
   interface Props {
@@ -20,6 +21,8 @@
     onChangeBlockBarPos: (next: BlockBarPosition) => void;
     onRunSync: (url: string, token: string) => void;
     onTokenUpdated: () => void;
+    onOpenExport: () => void;
+    onOpenImport: () => void;
   }
 
   let {
@@ -40,6 +43,8 @@
     onChangeBlockBarPos,
     onRunSync,
     onTokenUpdated,
+    onOpenExport,
+    onOpenImport,
   }: Props = $props();
 
   const ACCENT_PRESETS = [
@@ -186,25 +191,6 @@
     onTokenUpdated();
   }
 
-  function isSafeCredentialUrl(rawUrl: string): boolean {
-    try {
-      const u = new URL(rawUrl.trim());
-      if (u.protocol === 'https:') return true;
-      if (u.protocol !== 'http:') return false;
-      const h = u.hostname.toLowerCase();
-      if (h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]') return true;
-      if (h.startsWith('10.') || h.startsWith('192.168.')) return true;
-      const m = /^172\.(\d+)\./.exec(h);
-      if (m) {
-        const oct = Number(m[1]);
-        if (oct >= 16 && oct <= 31) return true;
-      }
-      return false;
-    } catch {
-      return false;
-    }
-  }
-
   async function handleSyncPasswordLogin(event: SubmitEvent) {
     event.preventDefault();
     if (!syncUrl.trim() || !syncLoginUser.trim() || !syncLoginPass || syncLoginBusy) return;
@@ -284,7 +270,7 @@
     onclick={(e) => { if (e.target === e.currentTarget && !syncRunning) onClose(); }}
     onkeydown={(e) => { if (e.key === 'Escape' && !syncRunning) onClose(); }}
   >
-    <div class="tabliau-modal-card settings-card">
+    <div class="tabliau-modal-card settings-card" {@attach focusTrap}>
       <header class="settings-header">
         <h3>Réglages</h3>
         <button type="button" class="close-btn" aria-label="Fermer les réglages" onclick={onClose}>×</button>
@@ -355,15 +341,21 @@
               Vos notes sont stockées en local (Markdown + JSON). Utilisez le bouton <code>☁ / ⊘</code> dans la barre latérale pour choisir quels carnets, sections ou pages restent strictement locaux.
             </p>
           </div>
-          {#if tabliauApi.isDesktop()}
-            <div class="row-btns" style="margin-top: 0.65rem;">
+          <div class="row-btns" style="margin-top: 0.65rem;">
+            <button type="button" class="primary-btn" onclick={onOpenExport}>
+              ⤓ Exporter des carnets…
+            </button>
+            {#if tabliauApi.isDesktop()}
+              <button type="button" onclick={onOpenImport}>
+                ⤒ Importer une sauvegarde…
+              </button>
               <button type="button" onclick={handleRunGc} disabled={gcRunning}>
                 {gcRunning ? 'Nettoyage…' : 'Nettoyer les assets orphelins'}
               </button>
-              {#if gcMessage}
-                <span class="hint">{gcMessage}</span>
-              {/if}
-            </div>
+            {/if}
+          </div>
+          {#if gcMessage}
+            <p class="hint">{gcMessage}</p>
           {/if}
         {:else if activeTab === 'server'}
           {#if tabliauApi.isDesktop()}

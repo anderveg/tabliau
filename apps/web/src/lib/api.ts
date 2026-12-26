@@ -25,6 +25,37 @@ export class UnauthorizedError extends Error {
   }
 }
 
+export class ConflictError extends Error {
+  serverDoc?: PageDoc;
+  constructor(message = 'Conflit de version sur la page', serverDoc?: PageDoc) {
+    super(message);
+    this.name = 'ConflictError';
+    this.serverDoc = serverDoc;
+  }
+}
+
+const pageEtags = new Map<string, string>();
+
+export function isSafeCredentialUrl(rawUrl: string): boolean {
+  try {
+    const u = new URL(rawUrl.trim());
+    if (u.username || u.password) return false;
+    if (u.protocol === 'https:') return true;
+    if (u.protocol !== 'http:') return false;
+    const h = u.hostname.toLowerCase();
+    if (h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]') return true;
+    if (h.startsWith('10.') || h.startsWith('192.168.')) return true;
+    const m = /^172\.(\d+)\./.exec(h);
+    if (m) {
+      const oct = Number(m[1]);
+      if (oct >= 16 && oct <= 31) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 export function getWebToken(): string {
   if (typeof localStorage === 'undefined') return '';
   return localStorage.getItem(WEB_TOKEN_KEY) ?? '';
@@ -155,18 +186,71 @@ export const tabliauApi = {
     if (isTauri()) {
       return invoke<PageDoc>('load_page', { relPath });
     }
-    return fetchJson<PageDoc>(`/api/page?path=${encodeURIComponent(relPath)}`);
+    const headers = new Headers();
+    const token = getWebToken();
+    if (token) headers.set('Authorization', `Bearer ${token}`);
+    const res = await fetch(`/api/page?path=${encodeURIComponent(relPath)}`, { headers });
+    if (res.status === 401) throw new UnauthorizedError();
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`;
+      try {
+        const data = (await res.json()) as { error?: string };
+        if (data?.error) msg = data.error;
+      } catch {
+        // ignore
+      }
+      throw new Error(msg);
+    }
+    const etag = res.headers.get('etag');
+    if (etag) pageEtags.set(relPath, etag);
+    return (await res.json()) as PageDoc;
   },
 
-  async savePage(relPath: string, doc: PageDoc): Promise<PageDoc> {
+  async savePage(relPath: string, doc: PageDoc, durable = false): Promise<PageDoc> {
     if (isTauri()) {
-      return invoke<PageDoc>('save_page', { relPath, doc });
+      return invoke<PageDoc>('save_page', { relPath, doc, durable });
     }
-    return fetchJson<PageDoc>(`/api/page?path=${encodeURIComponent(relPath)}`, {
+    const headers = new Headers({ 'Content-Type': 'application/json' });
+    const token = getWebToken();
+    if (token) headers.set('Authorization', `Bearer ${token}`);
+    const knownEtag = pageEtags.get(relPath);
+    if (knownEtag) headers.set('If-Match', knownEtag);
+
+    const qs = new URLSearchParams({ path: relPath });
+    if (durable) qs.set('durable', 'true');
+    const res = await fetch(`/api/page?${qs.toString()}`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify(doc),
     });
+    if (res.status === 401) throw new UnauthorizedError();
+    if (res.status === 409) {
+      const nextEtag = res.headers.get('etag');
+      if (nextEtag) pageEtags.set(relPath, nextEtag);
+      let serverDoc: PageDoc | undefined;
+      let msg = 'Conflit de version : la page a été modifiée ailleurs';
+      try {
+        const data = (await res.json()) as { error?: string; server_doc?: PageDoc };
+        if (data?.error) msg = data.error;
+        if (data?.server_doc) serverDoc = data.server_doc;
+      } catch {
+        // ignore
+      }
+      throw new ConflictError(msg, serverDoc);
+    }
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`;
+      try {
+        const data = (await res.json()) as { error?: string };
+        if (data?.error) msg = data.error;
+      } catch {
+        // ignore
+      }
+      throw new Error(msg);
+    }
+    const nextEtag = res.headers.get('etag');
+    if (nextEtag) pageEtags.set(relPath, nextEtag);
+    return (await res.json()) as PageDoc;
   },
 
   async storePageAsset(relPath: string, bytes: Uint8Array, ext: string): Promise<string> {
@@ -252,16 +336,16 @@ export const tabliauApi = {
     });
   },
 
-  async renameNode(relPath: string, title: string): Promise<void> {
+  async renameNode(relPath: string, title: string): Promise<string> {
     if (isTauri()) {
-      await invoke<string>('rename_node', { relPath, title });
-      return;
+      return invoke<string>('rename_node', { relPath, title });
     }
-    await fetchJson('/api/node/rename', {
+    const res = await fetchJson<{ title: string }>('/api/node/rename', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ path: relPath, title }),
     });
+    return res.title || title;
   },
 
   async deleteNode(relPath: string): Promise<void> {
@@ -295,13 +379,17 @@ export const tabliauApi = {
     return fetchJson<MeInfo>('/api/me');
   },
 
-  async listShareableUsers(): Promise<Array<{ username: string; display_name: string }>> {
+  async listShareableUsers(relPath?: string): Promise<Array<{ username: string; display_name: string }>> {
     if (isTauri()) return [];
-    return fetchJson<Array<{ username: string; display_name: string }>>('/api/users');
+    const qs = relPath ? `?path=${encodeURIComponent(relPath)}` : '';
+    return fetchJson<Array<{ username: string; display_name: string }>>(`/api/users${qs}`);
   },
 
   async login(username: string, password: string, baseUrl?: string): Promise<LoginResponse> {
     const cleanBase = baseUrl ? baseUrl.trim().replace(/\/+$/, '') : '';
+    if (cleanBase && !isSafeCredentialUrl(cleanBase)) {
+      throw new Error('HTTPS requis pour envoyer des identifiants vers un serveur distant.');
+    }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 15_000);
     let res: Response;

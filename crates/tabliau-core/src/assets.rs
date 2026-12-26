@@ -90,6 +90,53 @@ pub fn store_asset(
     Ok(format!("assets/{file_name}"))
 }
 
+/// Stocke un asset déjà écrit dans un fichier temporaire sans le recharger en mémoire.
+pub fn store_asset_from_file(
+    page_dir: &Path,
+    tmp_file: &Path,
+    sha256_hex: &str,
+    ext: &str,
+    prefix: Option<&str>,
+) -> Result<String> {
+    let assets_dir = page_dir.join("assets");
+    fs::create_dir_all(&assets_dir)?;
+
+    let hash_prefix = &sha256_hex[..sha256_hex.len().min(12)];
+    let ext = sanitize_ext(ext);
+    let file_name = match prefix.and_then(sanitize_prefix) {
+        Some(p) => format!("{p}_{hash_prefix}.{ext}"),
+        None => format!("{hash_prefix}.{ext}"),
+    };
+
+    let target = assets_dir.join(&file_name);
+    if target.exists() {
+        let _ = fs::remove_file(tmp_file);
+        return Ok(format!("assets/{file_name}"));
+    }
+
+    if fs::rename(tmp_file, &target).is_err() {
+        let tmp_copy = assets_dir.join(format!(".{file_name}.tmp.{}", crate::model::new_ulid()));
+        if let Err(err) = fs::copy(tmp_file, &tmp_copy) {
+            let _ = fs::remove_file(&tmp_copy);
+            let _ = fs::remove_file(tmp_file);
+            return Err(err.into());
+        }
+        if let Err(err) = fs::rename(&tmp_copy, &target) {
+            let _ = fs::remove_file(&tmp_copy);
+            let _ = fs::remove_file(tmp_file);
+            return Err(err.into());
+        }
+        let _ = fs::remove_file(tmp_file);
+    }
+
+    #[cfg(unix)]
+    if let Ok(dir) = fs::File::open(&assets_dir) {
+        let _ = dir.sync_all();
+    }
+
+    Ok(format!("assets/{file_name}"))
+}
+
 /// Détermine le type MIME d'un asset à partir de son extension.
 pub fn mime_for_asset(asset: &str) -> &'static str {
     let lower = asset.to_ascii_lowercase();

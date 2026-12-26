@@ -17,16 +17,23 @@ use axum::{
 use http_body_util::BodyExt;
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
-use tower_http::compression::CompressionLayer;
+use tower_http::compression::{
+    predicate::{DefaultPredicate, NotForContentType, Predicate},
+    CompressionLayer,
+};
 use tabliau_core::assets::mime_for_asset;
 use tabliau_core::error::TabliauError;
-use tabliau_core::fs_atomic::resolve_safe_rel_path;
-use tabliau_core::index::{SearchHit, SearchIndex};
+use tabliau_core::export::{export_to_zip_file_for_user, suggested_export_filename};
+use tabliau_core::fs_atomic::{encode_hex, resolve_safe_node_path, resolve_safe_rel_path};
+use tabliau_core::index::{SearchHit, SearchIndex, SearchIndexReader};
 use tabliau_core::media::enrich_url;
-use tabliau_core::model::{BlockKind, NodeMeta, PageDoc, ShareAccess, ShareEntry};
-use tabliau_core::sync::{build_manifest, is_syncable_rel_path, record_tombstone, SyncManifest};
+use tabliau_core::model::{new_ulid, BlockKind, NodeMeta, PageDoc, ShareAccess, ShareEntry};
+use tabliau_core::sync::{
+    build_manifest, is_syncable_rel_path, prune_empty_parents, record_tombstone, SyncManifest,
+};
 use tabliau_core::users::{
     authenticate_user_password, create_user, delete_user_checked, ensure_auth_marker_if_users_exist,
     hash_token, is_auth_initialized, load_users_checked, revoke_session_token, set_user_password,
@@ -40,33 +47,156 @@ use tabliau_core::vault::{
 #[folder = "../../apps/web/dist"]
 struct WebAssets;
 
+type TokenIndex = HashMap<String, (usize, bool)>;
+
 #[derive(Clone, Debug)]
 struct UsersCache {
     modified: Option<SystemTime>,
+    last_checked: Option<Instant>,
     state: Arc<UsersLoadState>,
+    token_index: Arc<TokenIndex>,
+}
+
+fn build_token_index(state: &UsersLoadState) -> Arc<TokenIndex> {
+    let mut map = HashMap::new();
+    if let UsersLoadState::Loaded(users) = state {
+        for (idx, user) in users.iter().enumerate() {
+            map.insert(user.token_hash.clone(), (idx, false));
+            for hash in user.active_session_hashes() {
+                map.insert(hash.to_string(), (idx, true));
+            }
+        }
+    }
+    Arc::new(map)
 }
 
 impl UsersCache {
     fn empty() -> Self {
         Self {
             modified: None,
+            last_checked: None,
             state: Arc::new(UsersLoadState::Absent),
+            token_index: Arc::new(HashMap::new()),
         }
     }
+}
+
+fn audit_log(actor: &str, action: &str, target: &str) {
+    eprintln!("tabliau-audit actor={actor} action={action} target={target}");
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum TreeViewKey {
+    Admin,
+    User(String),
+}
+
+struct TreeCache {
+    full: Arc<Vec<TreeNode>>,
+    views: HashMap<TreeViewKey, (Bytes, String)>,
+}
+
+fn refresh_index_acl(state: &AppState) {
+    if let Ok(entries) = SearchIndex::collect_acl_entries(&state.vault) {
+        if let Ok(mut idx) = state.index.lock() {
+            let _ = idx.apply_acl_entries(&entries);
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum TrustedProxy {
+    Exact(IpAddr),
+    V4 { net: u32, mask: u32 },
+    V6 { net: u128, mask: u128 },
+}
+
+impl TrustedProxy {
+    fn contains(&self, ip: IpAddr) -> bool {
+        match (self, ip) {
+            (TrustedProxy::Exact(a), b) => *a == b,
+            (TrustedProxy::V4 { net, mask }, IpAddr::V4(v4)) => (u32::from(v4) & *mask) == *net,
+            (TrustedProxy::V6 { net, mask }, IpAddr::V6(v6)) => (u128::from(v6) & *mask) == *net,
+            _ => false,
+        }
+    }
+}
+
+fn parse_trusted_proxies(raw: &str) -> Vec<TrustedProxy> {
+    let mut out = Vec::new();
+    for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some((ip_s, prefix_s)) = item.split_once('/') {
+            let Ok(prefix) = prefix_s.parse::<u32>() else {
+                continue;
+            };
+            if let Ok(v4) = ip_s.parse::<std::net::Ipv4Addr>() {
+                if prefix <= 32 {
+                    let mask = if prefix == 0 {
+                        0
+                    } else {
+                        !0u32 << (32 - prefix)
+                    };
+                    out.push(TrustedProxy::V4 {
+                        net: u32::from(v4) & mask,
+                        mask,
+                    });
+                }
+            } else if let Ok(v6) = ip_s.parse::<std::net::Ipv6Addr>() {
+                if prefix <= 128 {
+                    let mask = if prefix == 0 {
+                        0
+                    } else {
+                        !0u128 << (128 - prefix)
+                    };
+                    out.push(TrustedProxy::V6 {
+                        net: u128::from(v6) & mask,
+                        mask,
+                    });
+                }
+            }
+        } else if let Ok(ip) = item.parse::<IpAddr>() {
+            out.push(TrustedProxy::Exact(ip));
+        }
+    }
+    out
+}
+
+fn resolve_client_ip(headers: &HeaderMap, peer: IpAddr, trusted: &[TrustedProxy]) -> IpAddr {
+    if !trusted.iter().any(|p| p.contains(peer)) {
+        return peer;
+    }
+    let Some(xff) = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+    else {
+        return peer;
+    };
+    let ips: Vec<IpAddr> = xff
+        .split(',')
+        .filter_map(|part| part.trim().parse::<IpAddr>().ok())
+        .collect();
+    if let Some(client) = ips.iter().rev().find(|ip| !trusted.iter().any(|p| p.contains(**ip))) {
+        return *client;
+    }
+    ips.first().copied().unwrap_or(peer)
 }
 
 #[derive(Clone)]
 struct AppState {
     vault: Vault,
     index: Arc<Mutex<SearchIndex>>,
+    index_reader: Arc<Mutex<SearchIndexReader>>,
     token: Option<String>,
     users_cache: Arc<RwLock<UsersCache>>,
-    tree_cache: Arc<RwLock<Option<Arc<Vec<TreeNode>>>>>,
+    tree_cache: Arc<RwLock<Option<TreeCache>>>,
     was_auth_active: Arc<AtomicBool>,
+    trusted_proxies: Arc<Vec<TrustedProxy>>,
     login_semaphore: Arc<tokio::sync::Semaphore>,
     enrich_semaphore: Arc<tokio::sync::Semaphore>,
+    asset_upload_semaphore: Arc<tokio::sync::Semaphore>,
     sync_upload_semaphore: Arc<tokio::sync::Semaphore>,
     login_attempts: Arc<Mutex<HashMap<String, Vec<Instant>>>>,
+    enrich_attempts: Arc<Mutex<HashMap<String, Vec<Instant>>>>,
 }
 
 fn invalidate_tree_cache(state: &AppState) {
@@ -77,13 +207,16 @@ fn invalidate_tree_cache(state: &AppState) {
 
 fn get_cached_tree(state: &AppState) -> tabliau_core::error::Result<Arc<Vec<TreeNode>>> {
     if let Ok(guard) = state.tree_cache.read() {
-        if let Some(tree) = guard.as_ref() {
-            return Ok(Arc::clone(tree));
+        if let Some(cache) = guard.as_ref() {
+            return Ok(Arc::clone(&cache.full));
         }
     }
     let fresh = Arc::new(state.vault.list_tree()?);
     if let Ok(mut guard) = state.tree_cache.write() {
-        *guard = Some(Arc::clone(&fresh));
+        *guard = Some(TreeCache {
+            full: Arc::clone(&fresh),
+            views: HashMap::new(),
+        });
     }
     Ok(fresh)
 }
@@ -94,7 +227,7 @@ fn current_users_mtime(vault: &Vault) -> Option<SystemTime> {
         .ok()
 }
 
-fn get_users_state(state: &AppState) -> Arc<UsersLoadState> {
+fn get_users_snapshot(state: &AppState) -> (Arc<UsersLoadState>, Arc<TokenIndex>) {
     let mtime = current_users_mtime(&state.vault);
     if let Ok(guard) = state.users_cache.read() {
         if guard.modified == mtime {
@@ -102,18 +235,25 @@ fn get_users_state(state: &AppState) -> Arc<UsersLoadState> {
                 (UsersLoadState::Absent, None)
                 | (UsersLoadState::Loaded(_), Some(_))
                 | (UsersLoadState::Corrupted(_), Some(_)) => {
-                    return Arc::clone(&guard.state);
+                    return (Arc::clone(&guard.state), Arc::clone(&guard.token_index));
                 }
                 _ => {}
             }
         }
     }
     let loaded = Arc::new(load_users_checked(&state.vault));
+    let token_index = build_token_index(&loaded);
     if let Ok(mut guard) = state.users_cache.write() {
         guard.modified = mtime;
+        guard.last_checked = Some(Instant::now());
         guard.state = Arc::clone(&loaded);
+        guard.token_index = Arc::clone(&token_index);
     }
-    loaded
+    (loaded, token_index)
+}
+
+fn get_users_state(state: &AppState) -> Arc<UsersLoadState> {
+    get_users_snapshot(state).0
 }
 
 fn invalidate_users_cache(state: &AppState) {
@@ -122,25 +262,33 @@ fn invalidate_users_cache(state: &AppState) {
         if matches!(&loaded, UsersLoadState::Loaded(u) if !u.is_empty()) {
             state.was_auth_active.store(true, Ordering::Relaxed);
         }
+        let token_index = build_token_index(&loaded);
         guard.modified = match &loaded {
             UsersLoadState::Absent => None,
             UsersLoadState::Loaded(_) | UsersLoadState::Corrupted(_) => {
                 current_users_mtime(&state.vault)
             }
         };
+        guard.last_checked = Some(Instant::now());
         guard.state = Arc::new(loaded);
+        guard.token_index = token_index;
     }
 }
 
-fn match_user_in_slice<'a>(users: &'a [UserRecord], token: &str) -> Option<&'a UserRecord> {
+fn match_user_indexed<'a>(
+    users: &'a [UserRecord],
+    token_index: &HashMap<String, (usize, bool)>,
+    token: &str,
+) -> Option<(&'a UserRecord, bool)> {
     let candidate = hash_token(token.trim());
-    let mut matched: Option<&'a UserRecord> = None;
-    for user in users {
-        if user_matches_token_hash(user, &candidate) {
-            matched = Some(user);
+    if let Some(&(idx, is_session)) = token_index.get(&candidate) {
+        if let Some(user) = users.get(idx) {
+            if user_matches_token_hash(user, &candidate) {
+                return Some((user, is_session));
+            }
         }
     }
-    matched
+    None
 }
 
 #[derive(Clone, Debug)]
@@ -148,6 +296,7 @@ struct AuthContext {
     username: String,
     display_name: String,
     role: UserRole,
+    is_session_token: bool,
 }
 
 impl AuthContext {
@@ -210,7 +359,11 @@ async fn auth_middleware(
     next: Next,
 ) -> Response {
     let path = request.uri().path().to_string();
-    if !path.starts_with("/api/") || path == "/api/health" || path == "/api/login" {
+    if !path.starts_with("/api/")
+        || path == "/api/health"
+        || path == "/api/login"
+        || path == "/api/logout"
+    {
         return next.run(request).await;
     }
 
@@ -250,13 +403,14 @@ async fn auth_middleware(
                     username: "admin".to_string(),
                     display_name: "Administrateur".to_string(),
                     role: UserRole::Admin,
+                    is_session_token: false,
                 });
                 return next.run(request).await;
             }
         }
     }
 
-    let users_state = get_users_state(&state);
+    let (users_state, token_index) = get_users_snapshot(&state);
     match users_state.as_ref() {
         UsersLoadState::Corrupted(err) => {
             eprintln!("tabliau-server: .tabliau/users.json corrompu : {err}");
@@ -284,6 +438,7 @@ async fn auth_middleware(
                     username: "admin".to_string(),
                     display_name: "Administrateur".to_string(),
                     role: UserRole::Admin,
+                    is_session_token: false,
                 });
                 next.run(request).await
             } else {
@@ -315,15 +470,17 @@ async fn auth_middleware(
                     username: "admin".to_string(),
                     display_name: "Administrateur".to_string(),
                     role: UserRole::Admin,
+                    is_session_token: false,
                 });
                 return next.run(request).await;
             }
             if let Some(tok) = candidate {
-                if let Some(user) = match_user_in_slice(users, tok) {
+                if let Some((user, is_session)) = match_user_indexed(users, &token_index, tok) {
                     request.extensions_mut().insert(AuthContext {
                         username: user.username.clone(),
                         display_name: user.display_name.clone(),
                         role: user.role,
+                        is_session_token: is_session,
                     });
                     return next.run(request).await;
                 }
@@ -451,14 +608,17 @@ async fn get_me(
         role: auth.role,
         multi_user,
     });
-    if let Some(tok) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::trim)
-    {
-        if let Some(cookie) = session_cookie_header(tok, 2_592_000, request_is_https(&headers)) {
-            return ([(header::SET_COOKIE, cookie)], body).into_response();
+    if auth.is_session_token {
+        if let Some(tok) = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(str::trim)
+        {
+            if let Some(cookie) = session_cookie_header(tok, 2_592_000, request_is_https(&headers))
+            {
+                return ([(header::SET_COOKIE, cookie)], body).into_response();
+            }
         }
     }
     body.into_response()
@@ -470,19 +630,39 @@ struct ShareableUser {
     display_name: String,
 }
 
-async fn list_shareable_users(State(state): State<AppState>) -> Json<Vec<ShareableUser>> {
+#[derive(Deserialize)]
+struct OptionalPathQuery {
+    path: Option<String>,
+}
+
+async fn list_shareable_users(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Query(query): Query<OptionalPathQuery>,
+) -> Result<Json<Vec<ShareableUser>>, ApiError> {
+    let is_admin = auth.is_admin();
+    if !is_admin {
+        let Some(rel_path) = query.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(ApiError::Forbidden("paramètre path requis"));
+        };
+        require_owner_or_admin(&state.vault, rel_path, &auth)?;
+    }
     let users_state = get_users_state(&state);
     let list = match users_state.as_ref() {
         UsersLoadState::Loaded(users) => users
             .iter()
             .map(|u| ShareableUser {
                 username: u.username.clone(),
-                display_name: u.display_name.clone(),
+                display_name: if is_admin {
+                    u.display_name.clone()
+                } else {
+                    u.username.clone()
+                },
             })
             .collect(),
         _ => Vec::new(),
     };
-    Json(list)
+    Ok(Json(list))
 }
 
 async fn list_admin_users(
@@ -515,10 +695,20 @@ struct LoginResponse {
     user: UserPublic,
 }
 
+fn normalize_rate_limit_username(username: &str) -> String {
+    username
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .take(64)
+        .collect()
+}
+
 fn is_login_rate_limited(state: &AppState, ip: IpAddr, username: &str) -> bool {
-    let uname = username.trim().to_ascii_lowercase();
-    let user_key = format!("{ip}:{uname}");
+    let uname = normalize_rate_limit_username(username);
+    let pair_key = format!("{ip}:{uname}");
     let ip_key = format!("ip:{ip}");
+    let user_key = format!("user:{uname}");
     let now = Instant::now();
     let window = Duration::from_secs(60);
     let Ok(mut map) = state.login_attempts.lock() else {
@@ -532,11 +722,13 @@ fn is_login_rate_limited(state: &AppState, ip: IpAddr, username: &str) -> bool {
             false
         }
     };
-    check(&mut map, &user_key, 10) || check(&mut map, &ip_key, 60)
+    check(&mut map, &pair_key, 10)
+        || check(&mut map, &ip_key, 60)
+        || (!uname.is_empty() && check(&mut map, &user_key, 20))
 }
 
 fn record_login_failure(state: &AppState, ip: IpAddr, username: &str) {
-    let uname = username.trim().to_ascii_lowercase();
+    let uname = normalize_rate_limit_username(username);
     let now = Instant::now();
     let window = Duration::from_secs(60);
     let Ok(mut map) = state.login_attempts.lock() else {
@@ -548,7 +740,11 @@ fn record_login_failure(state: &AppState, ip: IpAddr, username: &str) {
             map.clear();
         }
     }
-    for key in [format!("{ip}:{uname}"), format!("ip:{ip}")] {
+    let mut keys = vec![format!("{ip}:{uname}"), format!("ip:{ip}")];
+    if !uname.is_empty() {
+        keys.push(format!("user:{uname}"));
+    }
+    for key in keys {
         let entries = map.entry(key).or_default();
         entries.retain(|t| now.duration_since(*t) < window);
         entries.push(now);
@@ -556,10 +752,9 @@ fn record_login_failure(state: &AppState, ip: IpAddr, username: &str) {
 }
 
 fn reset_login_failures(state: &AppState, ip: IpAddr, username: &str) {
-    let uname = username.trim().to_ascii_lowercase();
+    let uname = normalize_rate_limit_username(username);
     if let Ok(mut map) = state.login_attempts.lock() {
         map.remove(&format!("{ip}:{uname}"));
-        map.remove(&format!("ip:{ip}"));
     }
 }
 
@@ -583,7 +778,7 @@ async fn post_login(
         )
             .into_response();
     }
-    let ip = addr.ip();
+    let ip = resolve_client_ip(&headers, addr.ip(), &state.trusted_proxies);
     if is_login_rate_limited(&state, ip, &payload.username) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -663,10 +858,25 @@ async fn post_logout(
                 }
             })
         });
-    if let Some(tok) = bearer.or(cookie_tok).filter(|s| !s.is_empty()) {
+    let mut to_revoke = Vec::new();
+    if let Some(tok) = bearer.filter(|s| !s.is_empty()) {
+        to_revoke.push(tok);
+    }
+    if let Some(tok) = cookie_tok.filter(|s| !s.is_empty()) {
+        if !to_revoke.contains(&tok) {
+            to_revoke.push(tok);
+        }
+    }
+    if !to_revoke.is_empty() {
         let state_clone = state.clone();
         run_blocking(move || {
-            if revoke_session_token(&state_clone.vault, &tok)? {
+            let mut any_revoked = false;
+            for tok in to_revoke {
+                if revoke_session_token(&state_clone.vault, &tok)? {
+                    any_revoked = true;
+                }
+            }
+            if any_revoked {
                 invalidate_users_cache(&state_clone);
             }
             Ok(())
@@ -697,6 +907,8 @@ async fn create_admin_user(
         return Err(ApiError::Forbidden("droits administrateur requis"));
     }
     let state_clone = state.clone();
+    let actor = auth.username.clone();
+    let uname_log = payload.username.clone();
     let created = run_blocking(move || {
         let created = create_user(
             &state_clone.vault,
@@ -709,6 +921,7 @@ async fn create_admin_user(
         Ok(created)
     })
     .await?;
+    audit_log(&actor, "create_user", &uname_log);
     Ok(Json(created))
 }
 
@@ -727,12 +940,15 @@ async fn patch_admin_user_password(
         return Err(ApiError::Forbidden("droits administrateur requis"));
     }
     let state_clone = state.clone();
+    let actor = auth.username.clone();
+    let target_id = payload.id.clone();
     run_blocking(move || {
         set_user_password(&state_clone.vault, &payload.id, &payload.password)?;
         invalidate_users_cache(&state_clone);
         Ok(())
     })
     .await?;
+    audit_log(&actor, "set_password", &target_id);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -757,6 +973,7 @@ async fn post_admin_gc(
     let min_age = query.min_age_secs.unwrap_or(3600);
     let vault = state.vault.clone();
     let removed = run_blocking(move || vault.gc_all_assets(min_age)).await?;
+    audit_log(&auth.username, "gc_assets", &format!("removed={removed}"));
     Ok(Json(serde_json::json!({ "removed": removed })))
 }
 
@@ -770,13 +987,17 @@ async fn delete_admin_user(
     }
     let state_clone = state.clone();
     let has_global = state.token.is_some();
+    let actor = auth.username.clone();
+    let target_id = query.id.clone();
     run_blocking(move || {
         delete_user_checked(&state_clone.vault, &query.id, has_global)?;
         invalidate_users_cache(&state_clone);
         invalidate_tree_cache(&state_clone);
+        refresh_index_acl(&state_clone);
         Ok(())
     })
     .await?;
+    audit_log(&actor, "delete_user", &target_id);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -785,22 +1006,45 @@ async fn get_tree(
     Extension(auth): Extension<AuthContext>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let state_clone = state.clone();
-    let tree = run_blocking(move || {
-        let full = get_cached_tree(&state_clone)?;
-        if auth.is_admin() {
-            Ok((*full).clone())
-        } else {
-            let uname = auth.username.trim().to_ascii_lowercase();
-            Ok(filter_tree_for_user((*full).clone(), &uname, None))
-        }
-    })
-    .await?;
+    let uname = auth.username.trim().to_ascii_lowercase();
+    let view_key = if auth.is_admin() {
+        TreeViewKey::Admin
+    } else {
+        TreeViewKey::User(uname.clone())
+    };
 
-    let json = serde_json::to_string(&tree)
-        .map_err(|e| ApiError::Core(TabliauError::Json(e)))?;
-    let digest = hash_token(&json);
-    let etag_str = format!("\"{}\"", &digest[..16]);
+    let cached_view = state.tree_cache.read().ok().and_then(|guard| {
+        guard
+            .as_ref()
+            .and_then(|c| c.views.get(&view_key).cloned())
+    });
+
+    let (json_bytes, etag_str) = if let Some(hit) = cached_view {
+        hit
+    } else {
+        let state_clone = state.clone();
+        let vk = view_key.clone();
+        let is_admin = auth.is_admin();
+        run_blocking(move || {
+            let full = get_cached_tree(&state_clone)?;
+            let tree = if is_admin {
+                (*full).clone()
+            } else {
+                filter_tree_for_user((*full).clone(), &uname, None)
+            };
+            let json = Bytes::from(serde_json::to_vec(&tree)?);
+            let digest = hash_token(&String::from_utf8_lossy(&json));
+            let etag = format!("\"{}\"", &digest[..16]);
+            if let Ok(mut guard) = state_clone.tree_cache.write() {
+                if let Some(cache) = guard.as_mut() {
+                    cache.views.insert(vk, (json.clone(), etag.clone()));
+                }
+            }
+            Ok((json, etag))
+        })
+        .await?
+    };
+
     let etag = HeaderValue::from_str(&etag_str)
         .unwrap_or_else(|_| HeaderValue::from_static("\"tree\""));
 
@@ -829,7 +1073,7 @@ async fn get_tree(
             (header::CACHE_CONTROL, HeaderValue::from_static("private, no-cache")),
             (header::VARY, HeaderValue::from_static("Authorization")),
         ],
-        json,
+        json_bytes,
     )
         .into_response())
 }
@@ -896,6 +1140,9 @@ async fn create_page(
         if let Ok(mut idx) = state.index.lock() {
             let _ = idx.upsert_page(&created.rel_path, &created.doc);
         }
+        if !is_admin {
+            refresh_index_acl(&state);
+        }
         invalidate_tree_cache(&state);
         Ok(created)
     })
@@ -908,26 +1155,70 @@ struct PathQuery {
     path: String,
 }
 
+#[derive(Deserialize)]
+struct PutPageQuery {
+    path: String,
+    #[serde(default)]
+    durable: Option<bool>,
+}
+
+fn compute_page_etag(doc: &PageDoc) -> String {
+    let md = tabliau_core::markdown::serialize_index_md(doc);
+    let canvas_json = serde_json::to_vec(&doc.canvas).unwrap_or_default();
+    let mut hasher = Sha256::new();
+    hasher.update(md.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(&canvas_json);
+    let hex = encode_hex(&hasher.finalize());
+    format!("\"{}\"", &hex[..16])
+}
+
 async fn get_page(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Query(query): Query<PathQuery>,
-) -> Result<Json<PageDoc>, ApiError> {
+) -> Result<Response, ApiError> {
     require_read(&state.vault, &query.path, &auth)?;
     let vault = state.vault.clone();
-    Ok(Json(run_blocking(move || vault.load_page(&query.path)).await?))
+    let doc = run_blocking(move || vault.load_page(&query.path)).await?;
+    let etag_str = compute_page_etag(&doc);
+    let etag = HeaderValue::from_str(&etag_str)
+        .unwrap_or_else(|_| HeaderValue::from_static("\"page\""));
+    Ok(([(header::ETAG, etag)], Json(doc)).into_response())
 }
 
 async fn put_page(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
-    Query(query): Query<PathQuery>,
+    Query(query): Query<PutPageQuery>,
+    headers: HeaderMap,
     Json(mut doc): Json<PageDoc>,
-) -> Result<Json<PageDoc>, ApiError> {
+) -> Result<Response, ApiError> {
     require_write(&state.vault, &query.path, &auth)?;
-    let saved = run_blocking(move || {
+    let if_match = headers
+        .get(header::IF_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "*")
+        .map(str::to_string);
+
+    let outcome = run_blocking(move || {
+        let page_dir = resolve_safe_node_path(state.vault.root(), &query.path)?;
+        if !page_dir.join("index.md").is_file() {
+            return Err(TabliauError::NotFound(query.path));
+        }
+
+        if let Some(expected_etag) = if_match {
+            if let Ok(current_doc) = state.vault.load_page(&query.path) {
+                let current_etag = compute_page_etag(&current_doc);
+                if current_etag != expected_etag {
+                    return Ok(Err((current_doc, current_etag)));
+                }
+            }
+        }
+
         // Ne jamais accepter d'altération des champs d'autorité via PUT /api/page
-        let prev_meta = state.vault.load_node_meta(&query.path)?;
+        let prev_meta = state.vault.load_node_meta_checked(&query.path)?;
         let had_meta = prev_meta.is_some();
         let prev_title = prev_meta.as_ref().and_then(|p| p.title.clone());
         if let Some(prev) = prev_meta {
@@ -942,18 +1233,42 @@ async fn put_page(
             meta.shared_with.clear();
             meta.sync = None;
         }
-        state.vault.save_page(&query.path, &mut doc)?;
-        if let Ok(mut idx) = state.index.lock() {
-            let _ = idx.upsert_page(&query.path, &doc);
+        let durable = query.durable.unwrap_or(false);
+        let changed = state.vault.save_page_durable(&query.path, &mut doc, durable)?;
+        if changed {
+            if let Ok(mut idx) = state.index.lock() {
+                let _ = idx.upsert_page(&query.path, &doc);
+            }
+            let new_title = doc.meta.as_ref().and_then(|m| m.title.as_deref());
+            if !had_meta || prev_title.as_deref() != new_title {
+                invalidate_tree_cache(&state);
+            }
         }
-        let new_title = doc.meta.as_ref().and_then(|m| m.title.as_deref());
-        if !had_meta || prev_title.as_deref() != new_title {
-            invalidate_tree_cache(&state);
-        }
-        Ok(doc)
+        Ok(Ok(doc))
     })
     .await?;
-    Ok(Json(saved))
+
+    match outcome {
+        Ok(saved) => {
+            let etag_str = compute_page_etag(&saved);
+            let etag = HeaderValue::from_str(&etag_str)
+                .unwrap_or_else(|_| HeaderValue::from_static("\"page\""));
+            Ok(([(header::ETAG, etag)], Json(saved)).into_response())
+        }
+        Err((server_doc, server_etag)) => {
+            let etag = HeaderValue::from_str(&server_etag)
+                .unwrap_or_else(|_| HeaderValue::from_static("\"page\""));
+            Ok((
+                StatusCode::CONFLICT,
+                [(header::ETAG, etag)],
+                Json(serde_json::json!({
+                    "error": "conflit de version sur la page",
+                    "server_doc": server_doc,
+                })),
+            )
+                .into_response())
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -1008,14 +1323,18 @@ async fn patch_node_share(
         }
     }
     let state_clone = state.clone();
+    let actor = auth.username.clone();
+    let shared_path = payload.path.clone();
     let meta = run_blocking(move || {
         let meta = state_clone
             .vault
             .set_node_sharing(&payload.path, payload.shared_with)?;
+        refresh_index_acl(&state_clone);
         invalidate_tree_cache(&state_clone);
         Ok(meta)
     })
     .await?;
+    audit_log(&actor, "share_node", &shared_path);
     Ok(Json(meta))
 }
 
@@ -1043,6 +1362,7 @@ async fn patch_node_rename(
             if let Ok(mut idx) = state.index.lock() {
                 let _ = idx.upsert_page(&rel_path, &doc);
             }
+            refresh_index_acl(&state);
         }
         invalidate_tree_cache(&state);
         Ok(RenameNodeResponse {
@@ -1060,6 +1380,8 @@ async fn delete_node_handler(
     Query(query): Query<PathQuery>,
 ) -> Result<StatusCode, ApiError> {
     require_owner_or_admin(&state.vault, &query.path, &auth)?;
+    let actor = auth.username.clone();
+    let target_path = query.path.clone();
     run_blocking(move || {
         let deleted_pages = state.vault.delete_node(&query.path)?;
         if let Ok(mut idx) = state.index.lock() {
@@ -1071,6 +1393,7 @@ async fn delete_node_handler(
         Ok(())
     })
     .await?;
+    audit_log(&actor, "delete_node", &target_path);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1085,26 +1408,103 @@ struct AssetResponse {
     asset: String,
 }
 
+const MAX_ASSET_UPLOAD_BYTES: usize = 100 * 1024 * 1024;
+
 async fn upload_asset(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Query(query): Query<UploadAssetQuery>,
-    body: Bytes,
+    mut body: Body,
 ) -> Result<Json<AssetResponse>, ApiError> {
     require_write(&state.vault, &query.path, &auth)?;
-    let vault = state.vault.clone();
-    let asset = run_blocking(move || {
-        let raw_ext = query.ext.as_deref().unwrap_or("bin");
-        let clean_ext = tabliau_core::assets::sanitize_ext(raw_ext);
-        if !tabliau_core::assets::validate_asset_magic(&clean_ext, &body) {
-            return Err(TabliauError::InvalidFormat(format!(
-                "contenu incompatible avec l'extension .{clean_ext}"
-            )));
+    let Ok(Ok(_permit)) =
+        tokio::time::timeout(Duration::from_secs(15), state.asset_upload_semaphore.acquire())
+            .await
+    else {
+        return Err(ApiError::Core(TabliauError::InvalidFormat(
+            "trop d'uploads simultanés, réessayez".to_string(),
+        )));
+    };
+
+    let raw_ext = query.ext.as_deref().unwrap_or("bin");
+    let clean_ext = tabliau_core::assets::sanitize_ext(raw_ext);
+    let tmp_dir = state.vault.root().join(".tabliau").join("tmp");
+    tokio::fs::create_dir_all(&tmp_dir)
+        .await
+        .map_err(|e| ApiError::Core(TabliauError::Io(e)))?;
+    let tmp_path = tmp_dir.join(format!("upload-{}.tmp", new_ulid()));
+
+    let mut total_bytes = 0usize;
+    let mut header_buf = Vec::with_capacity(32);
+    let mut magic_checked = false;
+    let mut hasher = Sha256::new();
+
+    let stream_res: Result<(), ApiError> = async {
+        let mut file = tokio::fs::File::create(&tmp_path)
+            .await
+            .map_err(|e| ApiError::Core(TabliauError::Io(e)))?;
+
+        while let Some(frame_res) = body.frame().await {
+            let frame = frame_res.map_err(|e| {
+                ApiError::Core(TabliauError::InvalidFormat(format!("flux invalide : {e}")))
+            })?;
+            if let Ok(chunk) = frame.into_data() {
+                total_bytes = total_bytes.saturating_add(chunk.len());
+                if total_bytes > MAX_ASSET_UPLOAD_BYTES {
+                    return Err(ApiError::Core(TabliauError::InvalidFormat(
+                        "fichier trop volumineux (limite 100 Mo)".to_string(),
+                    )));
+                }
+                if !magic_checked {
+                    let take = (32 - header_buf.len()).min(chunk.len());
+                    header_buf.extend_from_slice(&chunk[..take]);
+                    if header_buf.len() >= 16 {
+                        if !tabliau_core::assets::validate_asset_magic(&clean_ext, &header_buf) {
+                            return Err(ApiError::Core(TabliauError::InvalidFormat(format!(
+                                "contenu incompatible avec l'extension .{clean_ext}"
+                            ))));
+                        }
+                        magic_checked = true;
+                    }
+                }
+                hasher.update(&chunk);
+                file.write_all(&chunk)
+                    .await
+                    .map_err(|e| ApiError::Core(TabliauError::Io(e)))?;
+            }
         }
-        vault.store_page_asset(&query.path, &body, &clean_ext, None)
+
+        if !magic_checked && !tabliau_core::assets::validate_asset_magic(&clean_ext, &header_buf) {
+            return Err(ApiError::Core(TabliauError::InvalidFormat(format!(
+                "contenu incompatible avec l'extension .{clean_ext}"
+            ))));
+        }
+        file.flush()
+            .await
+            .map_err(|e| ApiError::Core(TabliauError::Io(e)))?;
+        file.sync_all()
+            .await
+            .map_err(|e| ApiError::Core(TabliauError::Io(e)))?;
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = stream_res {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(err);
+    }
+
+    let sha_hex = encode_hex(&hasher.finalize());
+    let vault = state.vault.clone();
+    let tmp_for_store = tmp_path.clone();
+    let asset = run_blocking(move || {
+        vault.store_page_asset_from_file(&query.path, &tmp_for_store, &sha_hex, &clean_ext, None)
     })
-    .await?;
-    Ok(Json(AssetResponse { asset }))
+    .await;
+    if asset.is_err() {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+    }
+    Ok(Json(AssetResponse { asset: asset? }))
 }
 
 #[derive(Deserialize)]
@@ -1166,8 +1566,8 @@ async fn get_asset(
     let mime_str = mime_for_asset(&asset_name);
     let mime = HeaderValue::from_static(mime_str);
     let auth_active = state.token.is_some()
-        || matches!(get_users_state(&state).as_ref(), UsersLoadState::Loaded(u) if !u.is_empty())
-        || is_auth_initialized(&state.vault);
+        || state.was_auth_active.load(Ordering::Relaxed)
+        || matches!(get_users_state(&state).as_ref(), UsersLoadState::Loaded(u) if !u.is_empty());
     let cache = if auth_active {
         HeaderValue::from_static("private, no-store")
     } else {
@@ -1268,12 +1668,39 @@ struct EnrichPayload {
     url: String,
 }
 
+fn is_enrich_rate_limited(state: &AppState, username: &str) -> bool {
+    let key = username.trim().to_ascii_lowercase();
+    let now = Instant::now();
+    let window = Duration::from_secs(60);
+    let Ok(mut map) = state.enrich_attempts.lock() else {
+        return false;
+    };
+    if map.len() > 2048 {
+        map.retain(|_, ts| ts.iter().any(|t| now.duration_since(*t) < window));
+        if map.len() > 2048 {
+            map.clear();
+        }
+    }
+    let entries = map.entry(key).or_default();
+    entries.retain(|t| now.duration_since(*t) < window);
+    if entries.len() >= 20 {
+        return true;
+    }
+    entries.push(now);
+    false
+}
+
 async fn post_enrich(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Json(payload): Json<EnrichPayload>,
 ) -> Result<Json<BlockKind>, ApiError> {
     require_write(&state.vault, &payload.path, &auth)?;
+    if is_enrich_rate_limited(&state, &auth.username) {
+        return Err(ApiError::Core(TabliauError::InvalidFormat(
+            "quota d'enrichissement dépassé (max 20/min)".to_string(),
+        )));
+    }
     let Ok(Ok(_permit)) =
         tokio::time::timeout(Duration::from_secs(10), state.enrich_semaphore.acquire()).await
     else {
@@ -1291,15 +1718,6 @@ struct SearchQuery {
     limit: Option<usize>,
 }
 
-fn collect_allowed_page_paths(nodes: &[TreeNode], out: &mut std::collections::HashSet<String>) {
-    for node in nodes {
-        if node.kind == tabliau_core::vault::NodeKind::Page {
-            out.insert(node.rel_path.clone());
-        }
-        collect_allowed_page_paths(&node.children, out);
-    }
-}
-
 async fn search_pages(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
@@ -1307,54 +1725,98 @@ async fn search_pages(
 ) -> Result<Json<Vec<SearchHit>>, ApiError> {
     let limit = query.limit.unwrap_or(25).clamp(1, 200);
     let hits = run_blocking(move || {
+        let reader = state
+            .index_reader
+            .lock()
+            .map_err(|_| TabliauError::InvalidFormat("lecteur index verrouillé".to_string()))?;
         if auth.is_admin() {
-            let idx = state
-                .index
-                .lock()
-                .map_err(|_| TabliauError::InvalidFormat("index verrouillé".to_string()))?;
-            return idx.search(&query.q, limit);
+            return reader.search(&query.q, limit);
         }
-
-        let uname = auth.username.trim().to_ascii_lowercase();
-        let full_tree = get_cached_tree(&state)?;
-        let user_tree = filter_tree_for_user((*full_tree).clone(), &uname, None);
-        let mut allowed_paths = std::collections::HashSet::new();
-        collect_allowed_page_paths(&user_tree, &mut allowed_paths);
-        if allowed_paths.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        const BATCH_SIZE: usize = 500;
-        const MAX_SCAN_OFFSET: usize = 50_000;
-        let mut offset = 0usize;
-        let mut results = Vec::with_capacity(limit);
-
-        while results.len() < limit && offset < MAX_SCAN_OFFSET {
-            let batch = {
-                let idx = state
-                    .index
-                    .lock()
-                    .map_err(|_| TabliauError::InvalidFormat("index verrouillé".to_string()))?;
-                idx.search_with_offset(&query.q, BATCH_SIZE, offset)?
-            };
-            let batch_len = batch.len();
-            for hit in batch {
-                if allowed_paths.contains(&hit.rel_path) {
-                    results.push(hit);
-                    if results.len() >= limit {
-                        break;
-                    }
-                }
-            }
-            if batch_len < BATCH_SIZE {
-                break;
-            }
-            offset += BATCH_SIZE;
-        }
-        Ok(results)
+        reader.search_for_user(&query.q, &auth.username, limit)
     })
     .await?;
     Ok(Json(hits))
+}
+
+#[derive(Deserialize)]
+struct ExportPayload {
+    paths: Vec<String>,
+}
+
+async fn post_export(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(payload): Json<ExportPayload>,
+) -> Result<Response, ApiError> {
+    if payload.paths.is_empty() {
+        return Err(ApiError::Core(TabliauError::InvalidFormat(
+            "aucun carnet sélectionné pour l'export".to_string(),
+        )));
+    }
+    for rel in &payload.paths {
+        resolve_safe_node_path(state.vault.root(), rel)?;
+    }
+
+    let vault = state.vault.clone();
+    let paths = payload.paths;
+    let username = auth.username.clone();
+    let is_admin = auth.is_admin();
+    let tmp_path = std::env::temp_dir().join(format!("tabliau-export-{}.zip", new_ulid()));
+    let tmp_for_block = tmp_path.clone();
+
+    let (filename, total) = match run_blocking(move || {
+        let filename = suggested_export_filename(&vault, &paths);
+        export_to_zip_file_for_user(&vault, &paths, &tmp_for_block, &username, is_admin)?;
+        let len = std::fs::metadata(&tmp_for_block)?.len();
+        Ok((filename, len))
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            if let ApiError::Core(TabliauError::InvalidPath(ref msg)) = err {
+                if msg.starts_with("accès en lecture refusé") {
+                    return Err(ApiError::Forbidden("accès en lecture refusé sur ce nœud"));
+                }
+            }
+            return Err(err);
+        }
+    };
+
+    let file = match tokio::fs::File::open(&tmp_path).await {
+        Ok(f) => f,
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(ApiError::Core(TabliauError::Io(err)));
+        }
+    };
+
+    // Sur Unix, supprimer le lien immédiatement pour garantir le nettoyage même si le client coupe la connexion.
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(&tmp_path);
+
+    let safe_filename = filename.replace('"', "");
+    let disp = HeaderValue::from_str(&format!("attachment; filename=\"{safe_filename}\""))
+        .unwrap_or_else(|_| HeaderValue::from_static("attachment; filename=\"tabliau-export.zip\""));
+
+    audit_log(&auth.username, "export_zip", &filename);
+
+    let stream = ReaderStream::new(file);
+    Ok((
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("application/zip")),
+            (header::CONTENT_DISPOSITION, disp),
+            (header::CONTENT_LENGTH, HeaderValue::from(total)),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (
+                header::HeaderName::from_static("x-content-type-options"),
+                HeaderValue::from_static("nosniff"),
+            ),
+        ],
+        Body::from_stream(stream),
+    )
+        .into_response())
 }
 
 async fn get_sync_manifest(
@@ -1397,6 +1859,7 @@ async fn get_sync_file(
         .await
         .map_err(|e| ApiError::Core(TabliauError::Io(e)))?
         .len();
+
     let stream = ReaderStream::new(file);
     Ok((
         [
@@ -1516,6 +1979,7 @@ async fn put_sync_file(
                     }
                 }
             }
+            refresh_index_acl(&state_clone);
             invalidate_tree_cache(&state_clone);
             Ok(())
         })
@@ -1540,6 +2004,7 @@ async fn delete_sync_file(
         if disk_path.is_file() {
             std::fs::remove_file(&disk_path)?;
         }
+        prune_empty_parents(state.vault.root(), &disk_path);
         record_tombstone(&state.vault, &query.path)?;
         if query.path.ends_with("index.md") {
             if let Some(page_rel) = std::path::Path::new(&query.path)
@@ -1551,6 +2016,8 @@ async fn delete_sync_file(
                     let _ = idx.remove_page(page_rel);
                 }
             }
+        } else if query.path.ends_with("_node.toml") {
+            refresh_index_acl(&state);
         }
         invalidate_tree_cache(&state);
         Ok(())
@@ -1721,7 +2188,12 @@ fn build_router(state: AppState) -> Router {
         .route("/api/tree", get(get_tree))
         .route("/api/containers", post(create_container))
         .route("/api/pages", post(create_page))
-        .route("/api/page", get(get_page).put(put_page))
+        .route(
+            "/api/page",
+            get(get_page)
+                .put(put_page)
+                .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
         .route("/api/node/sync", patch(patch_node_sync))
         .route("/api/node/share", patch(patch_node_share))
         .route("/api/node/rename", patch(patch_node_rename))
@@ -1734,6 +2206,7 @@ fn build_router(state: AppState) -> Router {
         )
         .route("/api/enrich", post(post_enrich))
         .route("/api/search", get(search_pages))
+        .route("/api/export", post(post_export))
         .route("/api/sync/manifest", get(get_sync_manifest))
         .route(
             "/api/sync/file",
@@ -1743,7 +2216,15 @@ fn build_router(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(100 * 1024 * 1024)),
         )
         .fallback(serve_spa)
-        .layer(CompressionLayer::new())
+        .layer(
+            CompressionLayer::new().compress_when(
+                DefaultPredicate::new()
+                    .and(NotForContentType::new("image/"))
+                    .and(NotForContentType::new("video/"))
+                    .and(NotForContentType::new("application/pdf"))
+                    .and(NotForContentType::new("application/zip")),
+            ),
+        )
         .layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
         .with_state(state)
 }
@@ -1758,13 +2239,18 @@ async fn main() {
         .ensure_starter_content(&mut index)
         .expect("impossible d'initialiser le contenu de départ");
     index
-        .rebuild(&vault)
-        .expect("impossible de reconstruire l'index FTS5");
+        .sync_if_needed(&vault)
+        .expect("impossible de synchroniser l'index FTS5");
 
     let token = std::env::var("TABLIAU_TOKEN")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+
+    let trusted_proxies = std::env::var("TABLIAU_TRUSTED_PROXIES")
+        .ok()
+        .map(|raw| parse_trusted_proxies(&raw))
+        .unwrap_or_default();
 
     ensure_auth_marker_if_users_exist(&vault);
     let initial_auth_active = is_auth_initialized(&vault)
@@ -1779,17 +2265,24 @@ async fn main() {
         );
     }
 
+    let index_reader = SearchIndex::open_reader(&vault.index_db_path())
+        .expect("impossible d'ouvrir le lecteur FTS5");
+
     let state = AppState {
         vault,
         index: Arc::new(Mutex::new(index)),
+        index_reader: Arc::new(Mutex::new(index_reader)),
         token,
         users_cache: Arc::new(RwLock::new(UsersCache::empty())),
         tree_cache: Arc::new(RwLock::new(None)),
         was_auth_active: Arc::new(AtomicBool::new(initial_auth_active)),
+        trusted_proxies: Arc::new(trusted_proxies),
         login_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         enrich_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+        asset_upload_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         sync_upload_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         login_attempts: Arc::new(Mutex::new(HashMap::new())),
+        enrich_attempts: Arc::new(Mutex::new(HashMap::new())),
     };
 
     let host: IpAddr = std::env::var("TABLIAU_HOST")
@@ -1833,24 +2326,30 @@ mod tests {
         let vault = Vault::open_or_init(tmp.path()).unwrap();
         let mut index = SearchIndex::open(&vault.index_db_path()).unwrap();
         vault.ensure_starter_content(&mut index).unwrap();
-        index.rebuild(&vault).unwrap();
+        index.sync_if_needed(&vault).unwrap();
 
         ensure_auth_marker_if_users_exist(&vault);
         let initial_auth_active = is_auth_initialized(&vault)
             || matches!(load_users_checked(&vault), UsersLoadState::Loaded(u) if !u.is_empty())
             || vault.has_acl_metadata();
 
+        let index_reader = SearchIndex::open_reader(&vault.index_db_path()).unwrap();
+
         let state = AppState {
             vault: vault.clone(),
             index: Arc::new(Mutex::new(index)),
+            index_reader: Arc::new(Mutex::new(index_reader)),
             token: token.map(str::to_string),
             users_cache: Arc::new(RwLock::new(UsersCache::empty())),
             tree_cache: Arc::new(RwLock::new(None)),
             was_auth_active: Arc::new(AtomicBool::new(initial_auth_active)),
+            trusted_proxies: Arc::new(Vec::new()),
             login_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
             enrich_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            asset_upload_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
             sync_upload_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
             login_attempts: Arc::new(Mutex::new(HashMap::new())),
+            enrich_attempts: Arc::new(Mutex::new(HashMap::new())),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -3150,20 +3649,25 @@ mod tests {
         let _ = std::fs::remove_file(dir.path().join(".tabliau").join("auth_enabled"));
         let vault2 = Vault::open_or_init(dir.path()).unwrap();
         let index2 = SearchIndex::open(&vault2.index_db_path()).unwrap();
+        let reader2 = SearchIndex::open_reader(&vault2.index_db_path()).unwrap();
         let initial_auth_active = is_auth_initialized(&vault2)
             || matches!(load_users_checked(&vault2), UsersLoadState::Loaded(u) if !u.is_empty())
             || vault2.has_acl_metadata();
         let state2 = AppState {
             vault: vault2,
             index: Arc::new(Mutex::new(index2)),
+            index_reader: Arc::new(Mutex::new(reader2)),
             token: None,
             users_cache: Arc::new(RwLock::new(UsersCache::empty())),
             tree_cache: Arc::new(RwLock::new(None)),
             was_auth_active: Arc::new(AtomicBool::new(initial_auth_active)),
+            trusted_proxies: Arc::new(Vec::new()),
             login_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
             enrich_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            asset_upload_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
             sync_upload_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
             login_attempts: Arc::new(Mutex::new(HashMap::new())),
+            enrich_attempts: Arc::new(Mutex::new(HashMap::new())),
         };
         let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr2 = listener2.local_addr().unwrap();
@@ -3187,19 +3691,24 @@ mod tests {
         let vault3 = Vault::open_or_init(dir.path()).unwrap();
         assert!(vault3.read_vault_meta().unwrap().auth_initialized);
         let index3 = SearchIndex::open(&vault3.index_db_path()).unwrap();
+        let reader3 = SearchIndex::open_reader(&vault3.index_db_path()).unwrap();
         let state3 = AppState {
             vault: vault3,
             index: Arc::new(Mutex::new(index3)),
+            index_reader: Arc::new(Mutex::new(reader3)),
             token: None,
             users_cache: Arc::new(RwLock::new(UsersCache::empty())),
             tree_cache: Arc::new(RwLock::new(None)),
             was_auth_active: Arc::new(AtomicBool::new(is_auth_initialized(
                 &Vault::open_or_init(dir.path()).unwrap(),
             ))),
+            trusted_proxies: Arc::new(Vec::new()),
             login_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
             enrich_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            asset_upload_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
             sync_upload_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
             login_attempts: Arc::new(Mutex::new(HashMap::new())),
+            enrich_attempts: Arc::new(Mutex::new(HashMap::new())),
         };
         let listener3 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr3 = listener3.local_addr().unwrap();
@@ -3299,6 +3808,17 @@ mod tests {
                 .await
                 .unwrap();
             let mut doc = created.doc;
+            doc.canvas.blocks.insert(
+                "b1".to_string(),
+                tabliau_core::model::CanvasBlock {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 320.0,
+                    h: None,
+                    z: 1,
+                    kind: BlockKind::Text { bg: None },
+                },
+            );
             doc.markdown_blocks
                 .insert("b1".to_string(), "MotPagination prive".to_string());
             client
@@ -3324,6 +3844,17 @@ mod tests {
             .await
             .unwrap();
         let mut sdoc = shared.doc;
+        sdoc.canvas.blocks.insert(
+            "b1".to_string(),
+            tabliau_core::model::CanvasBlock {
+                x: 0.0,
+                y: 0.0,
+                w: 320.0,
+                h: None,
+                z: 1,
+                kind: BlockKind::Text { bg: None },
+            },
+        );
         sdoc.markdown_blocks
             .insert("b1".to_string(), "MotPagination partage".to_string());
         client
@@ -3355,5 +3886,516 @@ mod tests {
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].rel_path, shared.rel_path);
+    }
+
+    #[tokio::test]
+    async fn export_notebooks_zip_and_access_control() {
+        let (base, _dir, _vault) = spawn_test_server(Some("admin-tok")).await;
+        let client = reqwest::Client::new();
+
+        let alice: CreatedUser = client
+            .post(format!("{base}/api/admin/users"))
+            .bearer_auth("admin-tok")
+            .json(&serde_json::json!({
+                "username": "alice",
+                "display_name": "Alice",
+                "role": "user"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let bob: CreatedUser = client
+            .post(format!("{base}/api/admin/users"))
+            .bearer_auth("admin-tok")
+            .json(&serde_json::json!({
+                "username": "bob",
+                "display_name": "Bob",
+                "role": "user"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let alice_nb: TreeNode = client
+            .post(format!("{base}/api/containers"))
+            .bearer_auth(&alice.token)
+            .json(&serde_json::json!({ "parent_rel": null, "title": "Carnet Alice" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let page: CreatedPage = client
+            .post(format!("{base}/api/pages"))
+            .bearer_auth(&alice.token)
+            .json(&serde_json::json!({ "parent_rel": alice_nb.rel_path, "title": "Ma Note" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let asset_res = client
+            .post(format!("{base}/api/assets?path={}&ext=png", page.rel_path))
+            .bearer_auth(&alice.token)
+            .body(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRPNG_EXPORT_TEST".to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(asset_res.status(), reqwest::StatusCode::OK);
+
+        // Alice peut exporter son carnet en ZIP
+        let res = client
+            .post(format!("{base}/api/export"))
+            .bearer_auth(&alice.token)
+            .json(&serde_json::json!({ "paths": [alice_nb.rel_path] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            res.headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/zip")
+        );
+        let bytes = res.bytes().await.unwrap();
+        let archive = zip::ZipArchive::new(std::io::Cursor::new(bytes.as_ref())).unwrap();
+        let names: Vec<_> = archive.file_names().collect();
+        assert!(names.contains(&"carnet-alice/ma-note/index.md"));
+        assert!(names.contains(&"carnet-alice/ma-note/canvas.json"));
+        assert!(names.iter().any(|n| n.starts_with("carnet-alice/ma-note/assets/")));
+
+        // Bob ne peut pas exporter le carnet privé d'Alice
+        let forbidden = client
+            .post(format!("{base}/api/export"))
+            .bearer_auth(&bob.token)
+            .json(&serde_json::json!({ "paths": [alice_nb.rel_path] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(forbidden.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // Liste vide -> 400
+        let empty_res = client
+            .post(format!("{base}/api/export"))
+            .bearer_auth(&alice.token)
+            .json(&serde_json::json!({ "paths": [] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(empty_res.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // Chemin caché -> 400 ou 403
+        let hidden_res = client
+            .post(format!("{base}/api/export"))
+            .bearer_auth("admin-tok")
+            .json(&serde_json::json!({ "paths": [".tabliau"] }))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            hidden_res.status() == reqwest::StatusCode::BAD_REQUEST
+                || hidden_res.status() == reqwest::StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn security_fixes_b55_to_b61_and_tree_etag_work() {
+        let (base, _dir, vault) = spawn_test_server(Some("admin-tok")).await;
+        let client = reqwest::Client::new();
+
+        let alice: CreatedUser = client
+            .post(format!("{base}/api/admin/users"))
+            .bearer_auth("admin-tok")
+            .json(&serde_json::json!({
+                "username": "alice",
+                "display_name": "Alice",
+                "role": "user"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        // B-57 : /api/me avec jeton statique ne doit pas poser de cookie
+        let me_res = client
+            .get(format!("{base}/api/me"))
+            .bearer_auth("admin-tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(me_res.status(), reqwest::StatusCode::OK);
+        assert!(me_res.headers().get(reqwest::header::SET_COOKIE).is_none());
+
+        // B-58 : /api/logout avec jeton invalide retourne 204 (pas 401)
+        let logout_res = client
+            .post(format!("{base}/api/logout"))
+            .bearer_auth("invalid-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(logout_res.status(), reqwest::StatusCode::NO_CONTENT);
+
+        // B-61 : PUT /api/page sur chemin inexistant retourne 404
+        let put_missing = client
+            .put(format!("{base}/api/page?path=bienvenue/inexistante"))
+            .bearer_auth("admin-tok")
+            .json(&serde_json::json!({
+                "meta": null,
+                "title": "X",
+                "canvas": { "schema_version": 1, "viewport": { "x": 0, "y": 0, "zoom": 1 }, "blocks": {} },
+                "markdown_blocks": {}
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put_missing.status(), reqwest::StatusCode::NOT_FOUND);
+
+        // B-56 : export d'un carnet parent contenant 1 page partagée avec alice -> 200 filtré sans shared_with
+        client
+            .patch(format!("{base}/api/node/share"))
+            .bearer_auth("admin-tok")
+            .json(&serde_json::json!({
+                "path": "bienvenue/premiere-toile",
+                "shared_with": [{ "username": "alice", "access": "write" }]
+            }))
+            .send()
+            .await
+            .unwrap();
+
+        let export_parent = client
+            .post(format!("{base}/api/export"))
+            .bearer_auth(&alice.token)
+            .json(&serde_json::json!({ "paths": ["bienvenue"] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(export_parent.status(), reqwest::StatusCode::OK);
+        let zip_bytes = export_parent.bytes().await.unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes.as_ref())).unwrap();
+        let mut toml_content = String::new();
+        std::io::Read::read_to_string(
+            &mut archive.by_name("bienvenue/premiere-toile/_node.toml").unwrap(),
+            &mut toml_content,
+        )
+        .unwrap();
+        assert!(!toml_content.contains("shared_with"));
+
+        // B-55 : _node.toml corrompu bloque PUT /api/page sans écraser les ACL
+        let meta_path = vault.root().join("bienvenue/premiere-toile/_node.toml");
+        std::fs::write(&meta_path, "not = [valid toml").unwrap();
+        let doc: PageDoc = client
+            .get(format!("{base}/api/page?path=bienvenue/premiere-toile"))
+            .bearer_auth("admin-tok")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let put_corrupt = client
+            .put(format!("{base}/api/page?path=bienvenue/premiere-toile"))
+            .bearer_auth("admin-tok")
+            .json(&doc)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put_corrupt.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // B-59 : DELETE /api/sync/file purge les dossiers vides
+        let put_sync = client
+            .put(format!("{base}/api/sync/file?path=ghost/page/index.md"))
+            .bearer_auth("admin-tok")
+            .body(b"# Ghost\n".to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put_sync.status(), reqwest::StatusCode::NO_CONTENT);
+        let del_sync = client
+            .delete(format!("{base}/api/sync/file?path=ghost/page/index.md"))
+            .bearer_auth("admin-tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_sync.status(), reqwest::StatusCode::NO_CONTENT);
+        assert!(!vault.root().join("ghost").exists());
+
+        // A-48 : GET /api/tree ETag -> 304 Not Modified
+        let t1 = client
+            .get(format!("{base}/api/tree"))
+            .bearer_auth("admin-tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(t1.status(), reqwest::StatusCode::OK);
+        let etag = t1
+            .headers()
+            .get(reqwest::header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let t2 = client
+            .get(format!("{base}/api/tree"))
+            .bearer_auth("admin-tok")
+            .header(reqwest::header::IF_NONE_MATCH, etag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(t2.status(), reqwest::StatusCode::NOT_MODIFIED);
+    }
+
+    #[test]
+    fn trusted_proxy_and_client_ip_resolution_work() {
+        let trusted = parse_trusted_proxies("127.0.0.1, 10.0.0.0/8");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("198.51.100.42, 10.1.2.3"),
+        );
+
+        // Depuis un proxy de confiance -> extrait l'IP cliente réelle non-trusted
+        assert_eq!(
+            resolve_client_ip(&headers, "127.0.0.1".parse().unwrap(), &trusted),
+            "198.51.100.42".parse::<IpAddr>().unwrap()
+        );
+        // Depuis un pair non-trusted -> ignore X-Forwarded-For (anti-spoof)
+        assert_eq!(
+            resolve_client_ip(&headers, "203.0.113.9".parse().unwrap(), &trusted),
+            "203.0.113.9".parse::<IpAddr>().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn audit2_regressions_b81_b82_b84_b86_are_fixed() {
+        let (base, _dir, vault) = spawn_test_server(Some("admin-tok")).await;
+        let client = reqwest::Client::new();
+
+        // B-81 : __admin__ est interdit à la création et TreeViewKey est typé
+        let bad_user = client
+            .post(format!("{base}/api/admin/users"))
+            .bearer_auth("admin-tok")
+            .json(&serde_json::json!({
+                "username": "__admin__",
+                "display_name": "Trap",
+                "role": "user"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_user.status(), StatusCode::BAD_REQUEST);
+
+        let alice: CreatedUser = client
+            .post(format!("{base}/api/admin/users"))
+            .bearer_auth("admin-tok")
+            .json(&serde_json::json!({
+                "username": "alice",
+                "display_name": "Alice",
+                "role": "user",
+                "password": "alice-password-123"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        // B-82 : partage avec Alice puis révocation via PUT /api/sync/file de _node.toml -> /api/search vide
+        client
+            .patch(format!("{base}/api/node/share"))
+            .bearer_auth("admin-tok")
+            .json(&serde_json::json!({
+                "path": "bienvenue/premiere-toile",
+                "shared_with": [{ "username": "alice", "access": "write" }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        let search_before: Vec<SearchHit> = client
+            .get(format!("{base}/api/search?q=Tabliau"))
+            .bearer_auth(&alice.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!search_before.is_empty());
+
+        let clean_toml = "id = \"01MARY00000000000000000000\"\ntitle = \"Première toile\"\n";
+        let sync_revoke = client
+            .put(format!("{base}/api/sync/file?path=bienvenue/premiere-toile/_node.toml"))
+            .bearer_auth("admin-tok")
+            .body(clean_toml.as_bytes().to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sync_revoke.status(), StatusCode::NO_CONTENT);
+
+        let search_after: Vec<SearchHit> = client
+            .get(format!("{base}/api/search?q=Tabliau"))
+            .bearer_auth(&alice.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(search_after.is_empty());
+
+        // B-84 : /api/logout avec Bearer invalide + cookie de session valide révoque le cookie
+        let login_res: serde_json::Value = client
+            .post(format!("{base}/api/login"))
+            .json(&serde_json::json!({
+                "username": "alice",
+                "password": "alice-password-123"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sess_tok = login_res["token"].as_str().unwrap();
+        let logout_res = client
+            .post(format!("{base}/api/logout"))
+            .bearer_auth("stale-invalid-bearer")
+            .header(header::COOKIE, format!("tabliau_session={sess_tok}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(logout_res.status(), StatusCode::NO_CONTENT);
+        let me_after = client
+            .get(format!("{base}/api/me"))
+            .bearer_auth(sess_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(me_after.status(), StatusCode::UNAUTHORIZED);
+
+        // B-86 : erreur 400 sur _node.toml corrompu ne divulgue pas le chemin absolu du coffre
+        std::fs::write(
+            vault.root().join("bienvenue/premiere-toile/_node.toml"),
+            "not = [valid toml",
+        )
+        .unwrap();
+        let put_err = client
+            .put(format!("{base}/api/page?path=bienvenue/premiere-toile"))
+            .bearer_auth("admin-tok")
+            .json(&serde_json::json!({
+                "meta": null,
+                "title": "X",
+                "canvas": { "schema_version": 1, "viewport": { "x": 0, "y": 0, "zoom": 1 }, "blocks": {} },
+                "markdown_blocks": {}
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put_err.status(), StatusCode::BAD_REQUEST);
+        let err_body = put_err.text().await.unwrap();
+        assert!(!err_body.contains(&vault.root().display().to_string()));
+    }
+
+    #[tokio::test]
+    async fn page_etag_conflict_users_acl_and_durable_save_work() {
+        let (base, _dir, _vault) = spawn_test_server(Some("admin-tok")).await;
+        let client = reqwest::Client::new();
+
+        let alice: CreatedUser = client
+            .post(format!("{base}/api/admin/users"))
+            .bearer_auth("admin-tok")
+            .json(&serde_json::json!({
+                "username": "alice",
+                "display_name": "Alice",
+                "role": "user"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        // B-89 : GET /api/users sans ?path par non-admin -> 403
+        let users_no_path = client
+            .get(format!("{base}/api/users"))
+            .bearer_auth(&alice.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(users_no_path.status(), StatusCode::FORBIDDEN);
+
+        // B-89 : avec ?path sur un carnet dont alice est owner -> 200
+        let alice_nb: TreeNode = client
+            .post(format!("{base}/api/containers"))
+            .bearer_auth(&alice.token)
+            .json(&serde_json::json!({ "parent_rel": null, "title": "Carnet Alice" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let users_with_path = client
+            .get(format!("{base}/api/users?path={}", alice_nb.rel_path))
+            .bearer_auth(&alice.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(users_with_path.status(), StatusCode::OK);
+
+        // B-76 & B-94 : ETag sur GET /api/page, 409 Conflict sur mauvais If-Match, ?durable=1 OK
+        let get_page_res = client
+            .get(format!("{base}/api/page?path=bienvenue/premiere-toile"))
+            .bearer_auth("admin-tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(get_page_res.status(), StatusCode::OK);
+        let etag = get_page_res
+            .headers()
+            .get(reqwest::header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let doc: PageDoc = get_page_res.json().await.unwrap();
+
+        let conflict = client
+            .put(format!("{base}/api/page?path=bienvenue/premiere-toile&durable=true"))
+            .bearer_auth("admin-tok")
+            .header(reqwest::header::IF_MATCH, "\"stale-etag\"")
+            .json(&doc)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+        let conflict_json: serde_json::Value = conflict.json().await.unwrap();
+        assert!(conflict_json.get("server_doc").is_some());
+
+        let ok_put = client
+            .put(format!("{base}/api/page?path=bienvenue/premiere-toile&durable=true"))
+            .bearer_auth("admin-tok")
+            .header(reqwest::header::IF_MATCH, etag)
+            .json(&doc)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_put.status(), StatusCode::OK);
+        assert!(ok_put.headers().get(reqwest::header::ETAG).is_some());
     }
 }

@@ -185,3 +185,17 @@ export interface SyncReport {
   deleted_remote?: number;
   in_sync: number;
 }
+
+export interface ExportReport {
+  nodes_exported: number;
+  files_exported: number;
+  total_bytes: number;
+  destination?: string | null;
+}
+
+export interface ImportReport {
+  notebooks_imported: number;
+  files_imported: number;
+  total_bytes: number;
+  imported_paths: string[];
+}

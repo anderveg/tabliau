@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  web:
+    name: Frontend (Svelte + Vite)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - run: npm ci --prefix apps/web
+      - run: npm test --prefix apps/web
+      - run: npm run check --prefix apps/web
+      - run: npm run build --prefix apps/web
+      - name: Vérifier le budget du bundle initial (<= 60 Ko gzip)
+        run: |
+          js_gz=$(gzip -c apps/web/dist/assets/index-*.js | wc -c)
+          css_gz=$(gzip -c apps/web/dist/assets/index-*.css | wc -c)
+          total=$((js_gz + css_gz))
+          echo "Bundle initial gzip: ${total} octets (JS=${js_gz}, CSS=${css_gz})"
+          test "$total" -le 61440
+
+  rust:
+    name: Rust Workspace (Test, Clippy, Benches)
+    needs: web
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Dépendances système Tauri (Linux)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
+      - run: npm ci --prefix apps/web && npm run build --prefix apps/web
+      - run: cargo test --workspace
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace --benches --no-run

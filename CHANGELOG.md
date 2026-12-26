@@ -2,7 +2,29 @@
 
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
-## [Non publié]
+## [0.1.2.0] - 2026-12-26
+
+### Ajouté
+- **Export & import local des carnets (`tabliau-core`, `tabliau-server`, `src-tauri`, `apps/web`)** :
+  - Export d'un ou plusieurs carnets en archive `.zip` (Desktop, Android et Web avec streaming `res.body.pipeTo` via `showSaveFilePicker`) ou en dossier local (Desktop), avec filtrage par droits effectifs de lecture (`POST /api/export`) et neutralisation des ACL (`owner`, `shared_with`, `sync`).
+  - Import de sauvegardes locales (`.zip` ou dossier local sur Desktop ; `.zip` sans Base64 sur Android avec repli si nécessaire) avec protection anti Zip-Slip / zip-bomb, création atomique du dossier racine et renommage automatique `-import` en cas de collision.
+- **CI & benchmarks (`criterion`)** :
+  - Pipeline GitHub Actions (`.github/workflows/ci.yml`) exécutant tests frontend, `svelte-check`, build avec budget de bundle (60 Kio gzip), tests Rust, `clippy` et compilation des benchmarks `criterion` (`tabliau-core/benches/core_bench.rs`).
+
+### Corrigé & Sécurisé
+- **Authentification, sessions & contrôle d'accès (`tabliau-core`, `tabliau-server`, `src-tauri`)** :
+  - Expiration des sessions `Legacy`, clé typée `TreeViewKey` (interdiction du nom d'utilisateur `__admin__`), cookie de session réservé aux jetons de session, `/api/logout` exempt du middleware d'authentification et révoquant à la fois le jeton Bearer et le cookie `tabliau_session`.
+  - `GET /api/users` restreint au propriétaire du nœud (`?path=`) ou à l'administrateur, `TABLIAU_TRUSTED_PROXIES` (IP/CIDR) et quota par utilisateur sur `/api/login` et `/api/enrich`, journaux d'audit serveur sur les actions sensibles.
+  - Refus d'écrasement d'un `_node.toml` corrompu sans fuite du chemin absolu du coffre (avec déduplication des logs stderr), rafraîchissement de `page_readers` lors des synchronisations, `PUT /api/page` limité aux pages existantes (plafond 16 Mio), et détection de conflits `ETag` / `If-Match` (`409 Conflict`).
+  - Validation *magic bytes* et décodage base64 strict côté Tauri (`store_page_asset`).
+- **Durabilité & ergonomie (`vault.rs`, `apps/web`)** :
+  - Sauvegarde durable (`fsync`) toutes les 10 minutes par page et à la fermeture/masquage (`pagehide`, `visibilitychange`, `Ctrl+S` via `?durable=true`).
+  - Mode Focus conservant une instance Tiptap unique (`portalToBody`), accessibilité clavier étendue et piège de focus (`focusTrap`) sur toutes les modales.
+
+### Optimisé
+- Streaming `POST /api/assets` vers fichier temporaire disque avec calcul SHA-256 à la volée et contrôle *magic bytes* précoce (réduction du pic RAM).
+- Lecteur SQLite WAL séparé (`SearchIndexReader`) hors du verrou d'écriture pour les recherches FTS5, empreinte SHA-256 par fichier et démarrage incrémental (`sync_if_needed`), cache `(Bytes, ETag)` sur `/api/tree` et synchro concurrente bornée (`Semaphore(4)`, timeout 600 s).
+- Chargement paresseux des modales Export/Import (~57,7 Ko gzip initial), cache PWA versionné par build, recalcul incrémental des seules arêtes incidentes au déplacement et cache de défilement dans `Canvas.svelte`.
 
 ## [0.1.1.0] - 2026-12-23
 

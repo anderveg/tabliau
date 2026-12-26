@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
@@ -198,7 +199,7 @@ pub fn extract_html_metadata(html: &str, base_url: &Url) -> ExtractedMeta {
                 let raw_title = &html[content_start..content_start + end_rel];
                 let decoded = decode_html_entities(raw_title).trim().to_string();
                 if !decoded.is_empty() {
-                    meta.title = Some(decoded);
+                    meta.title = Some(truncate_chars(&decoded, 300));
                 }
             }
         }
@@ -540,17 +541,24 @@ pub fn detect_image_magic(bytes: &[u8]) -> Option<&'static str> {
 async fn download_limited_bytes(
     url: &str,
     max_bytes: usize,
+    clients: &mut HashMap<(String, SocketAddr), Client>,
 ) -> Option<(Vec<u8>, Option<String>)> {
     let mut current = Url::parse(url).ok()?;
     for _ in 0..=5 {
         let (clean_host, pinned_addr) = resolve_public_socket_addr(&current).await?;
-        let client = Client::builder()
-            .timeout(Duration::from_secs(8))
-            .redirect(Policy::none())
-            .user_agent("Tabliau/0.0.1 (+https://github.com)")
-            .resolve(&clean_host, pinned_addr)
-            .build()
-            .ok()?;
+        let key = (clean_host.clone(), pinned_addr);
+        if !clients.contains_key(&key) {
+            let ua = format!("Tabliau/{} (+https://github.com)", crate::VERSION);
+            let built = Client::builder()
+                .timeout(Duration::from_secs(8))
+                .redirect(Policy::none())
+                .user_agent(ua)
+                .resolve(&clean_host, pinned_addr)
+                .build()
+                .ok()?;
+            clients.insert(key.clone(), built);
+        }
+        let client = clients.get(&key)?;
 
         let mut resp = client.get(current.clone()).send().await.ok()?;
         if resp.status().is_redirection() {
@@ -594,15 +602,19 @@ async fn cache_remote_asset(
     url: &str,
     max_bytes: usize,
     prefix: &str,
+    clients: &mut HashMap<(String, SocketAddr), Client>,
 ) -> Option<String> {
-    let (bytes, ct) = download_limited_bytes(url, max_bytes).await?;
+    let (bytes, ct) = download_limited_bytes(url, max_bytes, clients).await?;
     let _mime_ok = ext_from_content_type_or_url(ct.as_deref(), url)?;
     let ext = detect_image_magic(&bytes)?;
     vault.store_page_asset(rel_path, &bytes, ext, Some(prefix)).ok()
 }
 
-async fn fetch_html_metadata(url: &Url) -> Option<ExtractedMeta> {
-    let (bytes, ct) = download_limited_bytes(url.as_str(), MAX_HTML_BYTES).await?;
+async fn fetch_html_metadata(
+    url: &Url,
+    clients: &mut HashMap<(String, SocketAddr), Client>,
+) -> Option<ExtractedMeta> {
+    let (bytes, ct) = download_limited_bytes(url.as_str(), MAX_HTML_BYTES, clients).await?;
     if let Some(ct_str) = ct {
         let lower = ct_str.to_ascii_lowercase();
         if !lower.contains("html") && !lower.contains("xhtml") && !lower.contains("text/plain") {
@@ -623,12 +635,14 @@ pub async fn enrich_url(vault: &Vault, rel_path: &str, raw_url: &str) -> Result<
         ));
     }
 
+    let mut clients: HashMap<(String, SocketAddr), Client> = HashMap::new();
+
     if let Some(video) = parse_video_url(parsed_url.as_str()) {
         let mut title = None;
         let mut remote_thumb = video.default_thumbnail_url.clone();
 
         if video.provider != "direct" {
-            if let Some(meta) = fetch_html_metadata(&parsed_url).await {
+            if let Some(meta) = fetch_html_metadata(&parsed_url, &mut clients).await {
                 title = meta.title;
                 remote_thumb = remote_thumb.or(meta.image_url);
             }
@@ -636,7 +650,15 @@ pub async fn enrich_url(vault: &Vault, rel_path: &str, raw_url: &str) -> Result<
 
         let thumbnail = match remote_thumb {
             Some(thumb_url) => {
-                cache_remote_asset(vault, rel_path, &thumb_url, MAX_MEDIA_BYTES, "thumb").await
+                cache_remote_asset(
+                    vault,
+                    rel_path,
+                    &thumb_url,
+                    MAX_MEDIA_BYTES,
+                    "thumb",
+                    &mut clients,
+                )
+                .await
             }
             None => None,
         };
@@ -660,7 +682,7 @@ pub async fn enrich_url(vault: &Vault, rel_path: &str, raw_url: &str) -> Result<
     let mut favicon = None;
     let mut fetched_at = None;
 
-    if let Some(meta) = fetch_html_metadata(&parsed_url).await {
+    if let Some(meta) = fetch_html_metadata(&parsed_url, &mut clients).await {
         fetched_at = Some(Utc::now());
         title = meta.title;
         description = meta.description;
@@ -668,8 +690,15 @@ pub async fn enrich_url(vault: &Vault, rel_path: &str, raw_url: &str) -> Result<
             site_name = meta.site_name;
         }
         if let Some(img_url) = meta.image_url {
-            thumbnail =
-                cache_remote_asset(vault, rel_path, &img_url, MAX_MEDIA_BYTES, "thumb").await;
+            thumbnail = cache_remote_asset(
+                vault,
+                rel_path,
+                &img_url,
+                MAX_MEDIA_BYTES,
+                "thumb",
+                &mut clients,
+            )
+            .await;
         }
         let fav_url = meta.favicon_url.or_else(|| {
             parsed_url
@@ -681,7 +710,15 @@ pub async fn enrich_url(vault: &Vault, rel_path: &str, raw_url: &str) -> Result<
                 .map(|u| u.to_string())
         });
         if let Some(fav) = fav_url {
-            favicon = cache_remote_asset(vault, rel_path, &fav, 512 * 1024, "fav").await;
+            favicon = cache_remote_asset(
+                vault,
+                rel_path,
+                &fav,
+                512 * 1024,
+                "fav",
+                &mut clients,
+            )
+            .await;
         }
     }
 

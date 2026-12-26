@@ -38,19 +38,19 @@ pub enum SessionEntry {
 }
 
 impl SessionEntry {
-    fn hash(&self) -> &str {
+    pub fn hash(&self) -> &str {
         match self {
             SessionEntry::Timed { hash, .. } => hash,
             SessionEntry::Legacy(h) => h,
         }
     }
 
-    fn is_expired(&self, now: DateTime<Utc>) -> bool {
+    pub fn is_expired(&self, now: DateTime<Utc>) -> bool {
         match self {
             SessionEntry::Timed { created_at, .. } => {
                 now.signed_duration_since(*created_at) > Duration::days(SESSION_TTL_DAYS)
             }
-            SessionEntry::Legacy(_) => false,
+            SessionEntry::Legacy(_) => true,
         }
     }
 }
@@ -68,6 +68,18 @@ pub struct UserRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub session_token_hashes: Vec<SessionEntry>,
     pub created_at: DateTime<Utc>,
+}
+
+impl UserRecord {
+    /// Retourne les empreintes des sessions actives (non expirées).
+    pub fn active_session_hashes(&self) -> Vec<&str> {
+        let now = Utc::now();
+        self.session_token_hashes
+            .iter()
+            .filter(|e| !e.is_expired(now))
+            .map(SessionEntry::hash)
+            .collect()
+    }
 }
 
 /// Vue publique d'un utilisateur (sans empreinte de jeton ni mot de passe).
@@ -260,7 +272,7 @@ pub fn create_user(
     }
 
     let mut users = load_users_for_mutation(vault)?;
-    if users.iter().any(|u| u.username == uname) || uname == "admin" {
+    if users.iter().any(|u| u.username == uname) || uname == "admin" || uname == "__admin__" {
         return Err(TabliauError::InvalidFormat(format!(
             "l'utilisateur '{uname}' existe déjà"
         )));
@@ -591,5 +603,25 @@ mod tests {
             load_users_checked(&vault),
             UsersLoadState::Corrupted(_)
         ));
+    }
+
+    #[test]
+    fn legacy_session_entries_are_rejected_as_expired() {
+        let tmp = tempdir().unwrap();
+        let vault = Vault::open_or_init(tmp.path()).unwrap();
+        let bob = create_user(&vault, "bob", "Bob", UserRole::User, None).unwrap();
+
+        let legacy_tok = "tbl_legacy_token_test";
+        let legacy_hash = hash_token(legacy_tok);
+        let mut users = load_users(&vault);
+        users[0]
+            .session_token_hashes
+            .push(SessionEntry::Legacy(legacy_hash.clone()));
+        let raw = serde_json::to_string_pretty(&users).unwrap();
+        fs::write(users_path(&vault), raw).unwrap();
+
+        let reloaded = load_users(&vault);
+        assert!(!user_matches_token_hash(&reloaded[0], &legacy_hash));
+        assert!(user_matches_token_hash(&reloaded[0], &hash_token(&bob.token)));
     }
 }

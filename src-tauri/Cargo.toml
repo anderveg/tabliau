@@ -17,3 +17,7 @@ serde.workspace = true
 serde_json.workspace = true
 url.workspace = true
 tabliau-core = { path = "../crates/tabliau-core" }
+tokio = { version = "1", features = ["sync"] }
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+rfd = "0.15"

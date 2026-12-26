@@ -13,6 +13,8 @@
     markdown: string;
     zoom: number;
     selected: boolean;
+    fullscreen?: boolean;
+    onExitFocus?: () => void;
     onSelect: (id: string) => void;
     onMove: (id: string, x: number, y: number) => void;
     onResizeWidth: (id: string, w: number) => void;
@@ -30,6 +32,8 @@
     markdown,
     zoom,
     selected,
+    fullscreen = false,
+    onExitFocus,
     onSelect,
     onMove,
     onResizeWidth,
@@ -40,6 +44,20 @@
     connectSource = false,
     connectActive = false,
   }: Props = $props();
+
+  function portalToBody(node: HTMLElement) {
+    const placeholder = document.createComment('tabliau-focus-portal');
+    if (node.parentNode) {
+      node.parentNode.insertBefore(placeholder, node);
+      document.body.appendChild(node);
+    }
+    return () => {
+      if (placeholder.parentNode) {
+        placeholder.parentNode.insertBefore(node, placeholder);
+        placeholder.remove();
+      }
+    };
+  }
 
   let editorHost: HTMLDivElement | undefined = $state();
   let editor: Editor | undefined = $state();
@@ -75,6 +93,18 @@
     const initialMd = untrack(() => markdown);
     mountedId = initialId;
     lastEmittedMd = initialMd;
+
+    let mdCommitTimer: ReturnType<typeof setTimeout> | undefined;
+    let mdDirty = false;
+    const flushMdCommit = (ed: Editor) => {
+      clearTimeout(mdCommitTimer);
+      mdCommitTimer = undefined;
+      if (!mdDirty) return;
+      mdDirty = false;
+      const nextMd = htmlToMarkdown(ed.getHTML());
+      lastEmittedMd = nextMd;
+      onChangeMarkdown(mountedId, nextMd);
+    };
 
     const instance = new Editor({
       element: editorHost,
@@ -137,20 +167,23 @@
         txTick++;
         onSelect(mountedId);
       },
-      onBlur: () => {
+      onBlur: ({ editor: ed }) => {
         focused = false;
+        flushMdCommit(ed);
       },
       onTransaction: () => {
         txTick++;
       },
       onUpdate: ({ editor: ed }) => {
-        const nextMd = htmlToMarkdown(ed.getHTML());
-        lastEmittedMd = nextMd;
-        onChangeMarkdown(mountedId, nextMd);
+        mdDirty = true;
+        clearTimeout(mdCommitTimer);
+        mdCommitTimer = setTimeout(() => flushMdCommit(ed), 180);
       },
     });
     editor = instance;
     return () => {
+      flushMdCommit(instance);
+      clearTimeout(mdCommitTimer);
       instance.destroy();
       editor = undefined;
     };
@@ -225,40 +258,19 @@
   }
 </script>
 
-<BlockFrame
-  {id}
-  x={block.x}
-  y={block.y}
-  w={block.w}
-  z={block.z}
-  {zoom}
-  selected={selected || focused}
-  label="texte"
-  resizeMode="width"
-  minWidth={220}
-  {onSelect}
-  {onMove}
-  onResize={(bid, w) => onResizeWidth(bid, w)}
-  {onCommit}
-  {onDelete}
-  {onStartConnect}
-  {connectSource}
-  {connectActive}
->
-  {#snippet headerActions()}
-    {#if (focused || insertMode !== null) && editor}
-      <div class="toolbar" role="toolbar" aria-label="Mise en forme">
-        <button type="button" aria-label="Gras" aria-pressed={activeMarks.bold} class={activeMarks.bold ? 'active' : undefined} onmousedown={(e) => e.preventDefault()} onclick={() => editor?.chain().focus().toggleBold().run()}>G</button>
-        <button type="button" aria-label="Italique" aria-pressed={activeMarks.italic} class={activeMarks.italic ? 'active' : undefined} onmousedown={(e) => e.preventDefault()} onclick={() => editor?.chain().focus().toggleItalic().run()}>I</button>
-        <button type="button" aria-label="Titre niveau 2" aria-pressed={activeMarks.h2} class={activeMarks.h2 ? 'active' : undefined} onmousedown={(e) => e.preventDefault()} onclick={() => editor?.chain().focus().toggleHeading({ level: 2 }).run()}>H2</button>
-        <button type="button" aria-label="Liste à puces" aria-pressed={activeMarks.bullet} class={activeMarks.bullet ? 'active' : undefined} onmousedown={(e) => e.preventDefault()} onclick={() => editor?.chain().focus().toggleBulletList().run()}>•</button>
-        <button type="button" aria-label="Bloc de code" aria-pressed={activeMarks.code} class={activeMarks.code ? 'active' : undefined} onmousedown={(e) => e.preventDefault()} onclick={() => editor?.chain().focus().toggleCodeBlock().run()}>{'</>'}</button>
-        <button type="button" aria-label="Insérer un lien" title="Insérer un lien" aria-pressed={activeMarks.link || insertMode === 'link'} class={activeMarks.link || insertMode === 'link' ? 'active' : undefined} onmousedown={(e) => e.preventDefault()} onclick={() => openInsert('link')}>🔗</button>
-        <button type="button" aria-label="Insérer une vidéo" title="Insérer une vidéo" aria-pressed={insertMode === 'video'} class={insertMode === 'video' ? 'active' : undefined} onmousedown={(e) => e.preventDefault()} onclick={() => openInsert('video')}>▶</button>
-      </div>
-    {/if}
-  {/snippet}
+{#snippet formatToolbar()}
+  <div class={['toolbar', fullscreen && 'fullscreen-toolbar']} role="toolbar" aria-label="Mise en forme">
+    <button type="button" aria-label="Gras" aria-pressed={activeMarks.bold} class={activeMarks.bold ? 'active' : undefined} onmousedown={(e) => e.preventDefault()} onclick={() => editor?.chain().focus().toggleBold().run()}>G</button>
+    <button type="button" aria-label="Italique" aria-pressed={activeMarks.italic} class={activeMarks.italic ? 'active' : undefined} onmousedown={(e) => e.preventDefault()} onclick={() => editor?.chain().focus().toggleItalic().run()}>I</button>
+    <button type="button" aria-label="Titre niveau 2" aria-pressed={activeMarks.h2} class={activeMarks.h2 ? 'active' : undefined} onmousedown={(e) => e.preventDefault()} onclick={() => editor?.chain().focus().toggleHeading({ level: 2 }).run()}>H2</button>
+    <button type="button" aria-label="Liste à puces" aria-pressed={activeMarks.bullet} class={activeMarks.bullet ? 'active' : undefined} onmousedown={(e) => e.preventDefault()} onclick={() => editor?.chain().focus().toggleBulletList().run()}>•</button>
+    <button type="button" aria-label="Bloc de code" aria-pressed={activeMarks.code} class={activeMarks.code ? 'active' : undefined} onmousedown={(e) => e.preventDefault()} onclick={() => editor?.chain().focus().toggleCodeBlock().run()}>{'</>'}</button>
+    <button type="button" aria-label="Insérer un lien" title="Insérer un lien" aria-pressed={activeMarks.link || insertMode === 'link'} class={activeMarks.link || insertMode === 'link' ? 'active' : undefined} onmousedown={(e) => e.preventDefault()} onclick={() => openInsert('link')}>🔗</button>
+    <button type="button" aria-label="Insérer une vidéo" title="Insérer une vidéo" aria-pressed={insertMode === 'video'} class={insertMode === 'video' ? 'active' : undefined} onmousedown={(e) => e.preventDefault()} onclick={() => openInsert('video')}>▶</button>
+  </div>
+{/snippet}
 
+{#snippet insertForm()}
   {#if insertMode}
     <form class="insert-bar" onsubmit={submitInsert}>
       <input
@@ -280,21 +292,153 @@
       <p class="insert-err">{insertError}</p>
     {/if}
   {/if}
+{/snippet}
 
-  <div class="editor-host" bind:this={editorHost}></div>
-</BlockFrame>
+{#if fullscreen}
+  <div class="focus-sheet" role="dialog" aria-modal="true" aria-label="Édition du bloc texte" {@attach portalToBody}>
+    <header class="focus-head">
+      <button type="button" class="focus-back" onclick={() => onExitFocus?.()}>← Toile</button>
+      <strong>Édition Focus</strong>
+      <button type="button" class="focus-done" onclick={() => onExitFocus?.()}>OK</button>
+    </header>
+    <div class="focus-body">
+      <div class="text-focus-wrap">
+        <div class="editor-host fullscreen-host" bind:this={editorHost}></div>
+        {@render insertForm()}
+        {#if editor}
+          {@render formatToolbar()}
+        {/if}
+      </div>
+    </div>
+  </div>
+{:else}
+  <BlockFrame
+    {id}
+    x={block.x}
+    y={block.y}
+    w={block.w}
+    z={block.z}
+    {zoom}
+    selected={selected || focused}
+    label="texte"
+    resizeMode="width"
+    minWidth={220}
+    {onSelect}
+    {onMove}
+    onResize={(bid, w) => onResizeWidth(bid, w)}
+    {onCommit}
+    {onDelete}
+    {onStartConnect}
+    {connectSource}
+    {connectActive}
+  >
+    {#snippet headerActions()}
+      {#if (focused || insertMode !== null) && editor}
+        {@render formatToolbar()}
+      {/if}
+    {/snippet}
+
+    {@render insertForm()}
+
+    <div class="editor-host" bind:this={editorHost}></div>
+  </BlockFrame>
+{/if}
 
 <style>
+  .focus-sheet {
+    position: fixed;
+    inset: 0;
+    z-index: 95;
+    background: var(--bg-surface);
+    display: flex;
+    flex-direction: column;
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+
+  .focus-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.6rem 0.9rem;
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+  }
+
+  .focus-back,
+  .focus-done {
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-canvas);
+    color: var(--text-primary);
+    border-radius: 10px;
+    padding: 0.38rem 0.75rem;
+    font-size: 0.85rem;
+    cursor: pointer;
+  }
+
+  .focus-done {
+    border-color: var(--accent);
+    background: var(--accent);
+    color: var(--accent-fg);
+    font-weight: 600;
+  }
+
+  .focus-body {
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .text-focus-wrap {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    min-height: 0;
+  }
+
+  .fullscreen-host {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 1rem 1.1rem;
+  }
+
+  .fullscreen-host :global(.ProseMirror) {
+    min-height: 100%;
+    font-size: 1rem;
+    line-height: 1.6;
+  }
+
   .toolbar {
     display: flex;
     align-items: center;
     gap: 0.2rem;
   }
 
+  .toolbar.fullscreen-toolbar {
+    gap: 0.4rem;
+    padding: 0.5rem 0.75rem;
+    border-top: 1px solid var(--border-subtle);
+    background: var(--bg-canvas);
+    overflow-x: auto;
+    flex-shrink: 0;
+  }
+
   .toolbar button {
     font-size: 0.72rem;
     padding: 0.1rem 0.35rem;
     border-radius: 4px;
+  }
+
+  .toolbar.fullscreen-toolbar button {
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    font-size: 0.84rem;
+    padding: 0.38rem 0.7rem;
+    border-radius: 10px;
+    flex-shrink: 0;
   }
 
   .toolbar button.active {

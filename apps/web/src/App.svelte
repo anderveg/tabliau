@@ -1,9 +1,10 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, type Component } from 'svelte';
   import Canvas from './components/Canvas.svelte';
   import SettingsModal from './components/SettingsModal.svelte';
   import Sidebar from './components/Sidebar.svelte';
-  import { getWebToken, setWebToken, UnauthorizedError, tabliauApi } from './lib/api';
+  import { ConflictError, getWebToken, setWebToken, UnauthorizedError, tabliauApi } from './lib/api';
+  import { focusTrap } from './lib/focusTrap';
   import type { BlockBarPosition, MeInfo, PageDoc, SettingsTab, ShareAccess, ShareEntry, SyncReport, TreeNode } from './lib/types';
 
   type SaveStatus = 'saved' | 'saving' | 'error';
@@ -72,6 +73,46 @@
   let renameDialog = $state<{ node: TreeNode; title: string } | null>(null);
   let renameInputEl = $state<HTMLInputElement | undefined>(undefined);
   let deleteDialog = $state<TreeNode | null>(null);
+  let exportDialog = $state<{ paths: string[] } | null>(null);
+  let importOpen = $state(false);
+  let ExportModalComp = $state<Component<{
+    open: boolean;
+    tree: TreeNode[];
+    initialSelectedPaths?: string[];
+    onClose: () => void;
+    onFlushSave: () => Promise<void>;
+  }> | null>(null);
+  let ImportModalComp = $state<Component<{
+    open: boolean;
+    onClose: () => void;
+    onImported: () => Promise<void>;
+  }> | null>(null);
+
+  $effect(() => {
+    if (exportDialog !== null && !ExportModalComp) {
+      void import('./components/ExportModal.svelte')
+        .then((m) => {
+          ExportModalComp = m.default;
+        })
+        .catch((err) => {
+          handleError(err);
+          exportDialog = null;
+        });
+    }
+  });
+
+  $effect(() => {
+    if (importOpen && !ImportModalComp) {
+      void import('./components/ImportModal.svelte')
+        .then((m) => {
+          ImportModalComp = m.default;
+        })
+        .catch((err) => {
+          handleError(err);
+          importOpen = false;
+        });
+    }
+  });
 
   let syncUrl = $state(typeof localStorage !== 'undefined' ? (localStorage.getItem('tabliau.syncUrl') ?? 'http://127.0.0.1:3030') : 'http://127.0.0.1:3030');
   let syncToken = $state(typeof localStorage !== 'undefined' ? (localStorage.getItem('tabliau.syncToken') ?? '') : '');
@@ -169,6 +210,8 @@
     createDialog = null;
     renameDialog = null;
     deleteDialog = null;
+    exportDialog = null;
+    importOpen = false;
     authUsername = '';
     authPassword = '';
     authError = null;
@@ -181,6 +224,10 @@
       setWebToken('');
       clearSession();
       errorMsg = 'Authentification requise';
+      return;
+    }
+    if (err instanceof ConflictError) {
+      errorMsg = err.message;
       return;
     }
     errorMsg = err instanceof Error ? err.message : String(err);
@@ -199,7 +246,7 @@
     tree = await tabliauApi.listTree();
   }
 
-  async function flushSave(relPath: string, doc: PageDoc, refreshSidebar: boolean) {
+  async function flushSave(relPath: string, doc: PageDoc, refreshSidebar: boolean, durable = false) {
     if (pendingSave) {
       await pendingSave;
     }
@@ -208,7 +255,7 @@
     saveStatus = 'saving';
     const run = (async () => {
       try {
-        const saved = await tabliauApi.savePage(relPath, doc);
+        const saved = await tabliauApi.savePage(relPath, doc, durable);
         if (seq === saveSeq) {
           saveStatus = 'saved';
           errorMsg = null;
@@ -237,13 +284,27 @@
     await run;
   }
 
-  function flushPendingNow() {
+  function flushPendingNow(durable = false) {
     if (saveTimer && activePath && activeDoc) {
       clearTimeout(saveTimer);
       saveTimer = undefined;
       const dirtyTitle = titleDirty;
       titleDirty = false;
-      void flushSave(activePath, activeDoc, dirtyTitle);
+      void flushSave(activePath, activeDoc, dirtyTitle, durable);
+    }
+  }
+
+  async function flushPendingAndAwait() {
+    while ((saveTimer && activePath && activeDoc) || pendingSave) {
+      if (saveTimer && activePath && activeDoc) {
+        clearTimeout(saveTimer);
+        saveTimer = undefined;
+        const dirtyTitle = titleDirty;
+        titleDirty = false;
+        await flushSave(activePath, activeDoc, dirtyTitle);
+      } else if (pendingSave) {
+        await pendingSave;
+      }
     }
   }
 
@@ -348,7 +409,7 @@
     };
     if (!tabliauApi.isDesktop()) {
       try {
-        shareUsers = await tabliauApi.listShareableUsers();
+        shareUsers = await tabliauApi.listShareableUsers(node.rel_path);
       } catch {
         shareUsers = [];
       }
@@ -397,13 +458,13 @@
     const target = renameDialog.node;
     renameDialog = null;
     try {
-      await tabliauApi.renameNode(target.rel_path, title);
+      const cleanTitle = await tabliauApi.renameNode(target.rel_path, title);
       await refreshTree();
       if (activePath === target.rel_path && activeDoc) {
         activeDoc = {
           ...activeDoc,
-          title,
-          meta: activeDoc.meta ? { ...activeDoc.meta, title } : activeDoc.meta,
+          title: cleanTitle,
+          meta: activeDoc.meta ? { ...activeDoc.meta, title: cleanTitle } : activeDoc.meta,
         };
       }
     } catch (err) {
@@ -507,10 +568,10 @@
 </script>
 
 <svelte:window
-  onpagehide={flushPendingNow}
+  onpagehide={() => flushPendingNow(true)}
   onvisibilitychange={() => {
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-      flushPendingNow();
+      flushPendingNow(true);
     }
   }}
   onkeydown={(e) => {
@@ -521,7 +582,7 @@
         saveTimer = undefined;
         const dirtyTitle = titleDirty;
         titleDirty = false;
-        void flushSave(activePath, activeDoc, dirtyTitle);
+        void flushSave(activePath, activeDoc, dirtyTitle, true);
       }
     }
     if (e.key === 'Escape') {
@@ -555,6 +616,7 @@
     onShareNode={openShareDialog}
     onRenameNode={(node) => (renameDialog = { node, title: node.title })}
     onDeleteNode={(node) => (deleteDialog = node)}
+    onExportNode={(node) => (exportDialog = { paths: [node.rel_path] })}
   />
 
   <main class="main-area">
@@ -693,7 +755,7 @@
     onclick={(e) => { if (e.target === e.currentTarget) createDialog = null; }}
     onkeydown={(e) => { if (e.key === 'Escape') createDialog = null; }}
   >
-    <form class="tabliau-modal-card" onsubmit={submitCreateDialog}>
+    <form class="tabliau-modal-card" {@attach focusTrap} onsubmit={submitCreateDialog}>
       <h3>{createDialog.kind === 'notebook' ? 'Nouveau carnet' : createDialog.kind === 'section' ? 'Nouvelle section' : 'Nouvelle page'}</h3>
       <input bind:this={createInputEl} type="text" placeholder="Nom…" bind:value={createDialog.title} />
       <div class="tabliau-modal-actions">
@@ -714,7 +776,7 @@
     onclick={(e) => { if (e.target === e.currentTarget) renameDialog = null; }}
     onkeydown={(e) => { if (e.key === 'Escape') renameDialog = null; }}
   >
-    <form class="tabliau-modal-card" onsubmit={submitRenameDialog}>
+    <form class="tabliau-modal-card" {@attach focusTrap} onsubmit={submitRenameDialog}>
       <h3>Renommer</h3>
       <input bind:this={renameInputEl} type="text" placeholder="Nouveau nom…" bind:value={renameDialog.title} />
       <div class="tabliau-modal-actions">
@@ -735,7 +797,7 @@
     onclick={(e) => { if (e.target === e.currentTarget) deleteDialog = null; }}
     onkeydown={(e) => { if (e.key === 'Escape') deleteDialog = null; }}
   >
-    <div class="tabliau-modal-card">
+    <div class="tabliau-modal-card" {@attach focusTrap}>
       <h3>Supprimer « {deleteDialog.title} » ?</h3>
       <p class="sync-hint">Cette action supprime l'élément et son contenu sur disque.</p>
       <div class="tabliau-modal-actions">
@@ -756,7 +818,7 @@
     onclick={(e) => { if (e.target === e.currentTarget) shareDialog = null; }}
     onkeydown={(e) => { if (e.key === 'Escape') shareDialog = null; }}
   >
-    <form class="tabliau-modal-card" onsubmit={saveShareDialog}>
+    <form class="tabliau-modal-card" {@attach focusTrap} onsubmit={saveShareDialog}>
       <h3>Partager « {shareDialog.node.title} »</h3>
       <div class="share-add-row">
         <input
@@ -815,6 +877,14 @@
   onRunSync={(_url, _tok) => {
     void runSync();
   }}
+  onOpenExport={() => {
+    settingsOpen = false;
+    exportDialog = { paths: tree.map((n) => n.rel_path) };
+  }}
+  onOpenImport={() => {
+    settingsOpen = false;
+    importOpen = true;
+  }}
   onTokenUpdated={() => {
     void (async () => {
       if (!getWebToken()) {
@@ -838,6 +908,26 @@
   }}
 />
 
+{#if ExportModalComp}
+  <ExportModalComp
+    open={exportDialog !== null}
+    {tree}
+    initialSelectedPaths={exportDialog?.paths ?? []}
+    onClose={() => (exportDialog = null)}
+    onFlushSave={flushPendingAndAwait}
+  />
+{/if}
+
+{#if ImportModalComp}
+  <ImportModalComp
+    open={importOpen}
+    onClose={() => (importOpen = false)}
+    onImported={async () => {
+      await refreshTree();
+    }}
+  />
+{/if}
+
 {#if authOpen}
   <div
     class="tabliau-modal-backdrop"
@@ -848,7 +938,7 @@
     onclick={(e) => { if (e.target === e.currentTarget) authOpen = false; }}
     onkeydown={(e) => { if (e.key === 'Escape') authOpen = false; }}
   >
-    <form class="tabliau-modal-card" onsubmit={submitAuth}>
+    <form class="tabliau-modal-card" {@attach focusTrap} onsubmit={submitAuth}>
       <h3>Connexion au serveur</h3>
       {#if authMode === 'password'}
         <input

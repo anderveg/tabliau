@@ -1,4 +1,4 @@
-const CACHE_NAME = 'tabliau-pwa-v5';
+const CACHE_NAME = 'tabliau-pwa-__BUILD_ID__';
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();

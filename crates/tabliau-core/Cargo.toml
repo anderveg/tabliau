@@ -17,7 +17,13 @@ rusqlite.workspace = true
 directories.workspace = true
 reqwest.workspace = true
 url.workspace = true
-tokio = { version = "1", features = ["net", "fs", "io-util", "rt"] }
+tokio = { version = "1", features = ["net", "fs", "io-util", "rt", "sync", "time"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 tempfile = "3"
+criterion = "0.5"
+
+[[bench]]
+name = "core_bench"
+harness = false

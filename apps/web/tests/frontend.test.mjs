@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { generateBlockId, generateEdgeId } from '../src/lib/api.ts';
+import { generateBlockId, generateEdgeId, isSafeCredentialUrl } from '../src/lib/api.ts';
+import { suggestedExportFilename } from '../src/lib/exportImport.ts';
 import { isSafeHref, parseVideoUrl } from '../src/lib/tiptapMedia.ts';
 
 test('generateBlockId et generateEdgeId produisent des identifiants uniques préfixés', () => {
@@ -41,4 +42,24 @@ test('isSafeHref et parseVideoUrl valident les URL sûres et bloquent les schém
   assert.equal(pt?.provider, 'peertube');
 
   assert.equal(parseVideoUrl('ftp://example.org/video.mp4'), null);
+});
+
+test('suggestedExportFilename génère un nom de fichier ZIP propre et daté', () => {
+  assert.equal(
+    suggestedExportFilename(['Travail & Études'], '2026-12-26'),
+    'travail-etudes-2026-12-26.zip',
+  );
+  assert.equal(
+    suggestedExportFilename(['carnet-1', 'carnet-2'], '2026-12-26'),
+    'tabliau-export-2026-12-26.zip',
+  );
+});
+
+test('isSafeCredentialUrl autorise HTTPS et LAN privé mais bloque HTTP public et userinfo', () => {
+  assert.equal(isSafeCredentialUrl('https://notes.example.org'), true);
+  assert.equal(isSafeCredentialUrl('http://127.0.0.1:3030'), true);
+  assert.equal(isSafeCredentialUrl('http://192.168.1.42:3030'), true);
+  assert.equal(isSafeCredentialUrl('http://notes.example.org'), false);
+  assert.equal(isSafeCredentialUrl('https://user:pass@notes.example.org'), false);
+  assert.equal(isSafeCredentialUrl('/api/login'), false);
 });

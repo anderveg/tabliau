@@ -52,7 +52,11 @@
   let spaceHeld = $state(false);
   let panning = $state(false);
   let longPressPanning = $state(false);
+  const LOD_ZOOM_THRESHOLD = 0.65;
+  let prePlanViewport = $state<Viewport | null>(null);
+  let focusBlockId = $state<string | null>(null);
   const selectedBlock = $derived(selectedId ? (doc.canvas.blocks[selectedId] ?? null) : null);
+  const focusBlock = $derived(focusBlockId ? (doc.canvas.blocks[focusBlockId] ?? null) : null);
   let urlDialogOpen = $state(false);
   let urlInput = $state('');
   let urlError = $state<string | null>(null);
@@ -209,14 +213,22 @@
     return computeEdgePath(from, { x: cursor.x - 1, y: cursor.y - 1, w: 2, h: 2 }).d;
   }
 
+  let edgePathCache = new Map<string, { sig: string; geom: EdgeGeom }>();
+
   const renderedEdges = $derived.by(() => {
     const out: Array<{ edge: CanvasEdge; geom: EdgeGeom }> = [];
+    const nextCache = new Map<string, { sig: string; geom: EdgeGeom }>();
     for (const edge of doc.canvas.edges ?? []) {
       const r1 = getBlockRect(edge.from);
       const r2 = getBlockRect(edge.to);
       if (!r1 || !r2) continue;
-      out.push({ edge, geom: computeEdgePath(r1, r2) });
+      const sig = `${r1.x},${r1.y},${r1.w},${r1.h}|${r2.x},${r2.y},${r2.w},${r2.h}`;
+      const hit = edgePathCache.get(edge.id);
+      const geom = hit && hit.sig === sig ? hit.geom : computeEdgePath(r1, r2);
+      nextCache.set(edge.id, { sig, geom });
+      out.push({ edge, geom });
     }
+    edgePathCache = nextCache;
     return out;
   });
 
@@ -561,16 +573,174 @@
     };
   });
 
-  function centerOnBlock(id: string) {
+  function centerOnBlock(id: string, targetZoom = Math.min(viewport.zoom, 1)) {
     const blk = doc.canvas.blocks[id];
     if (!blk || !stageEl) return;
     const rect = stageEl.getBoundingClientRect();
-    const targetZoom = Math.min(viewport.zoom, 1);
     const bw = blk.w;
     const bh = blk.h ?? 180;
     const nextX = Math.round(rect.width / 2 - (blk.x + bw / 2) * targetZoom);
     const nextY = Math.round(rect.height / 2 - (blk.y + bh / 2) * targetZoom);
     updateViewport(nextX, nextY, targetZoom);
+  }
+
+  const isSemanticOverview = $derived(viewport.zoom < LOD_ZOOM_THRESHOLD);
+
+  function togglePlanView() {
+    if (isSemanticOverview) {
+      if (prePlanViewport) {
+        updateViewport(prePlanViewport.x, prePlanViewport.y, prePlanViewport.zoom);
+        prePlanViewport = null;
+      } else {
+        updateViewport(0, 0, 1);
+      }
+      return;
+    }
+    prePlanViewport = { ...viewport };
+    const entries = Object.values(doc.canvas.blocks);
+    const planZoom = 0.5;
+    if (entries.length === 0 || !stageEl) {
+      updateViewport(0, 0, planZoom);
+      return;
+    }
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const blk of entries) {
+      minX = Math.min(minX, blk.x);
+      minY = Math.min(minY, blk.y);
+      maxX = Math.max(maxX, blk.x + blk.w);
+      maxY = Math.max(maxY, blk.y + (blk.h ?? 160));
+    }
+    const rect = stageEl.getBoundingClientRect();
+    const cx = (minX + maxX) / 2;
+    const cy = (minY + maxY) / 2;
+    updateViewport(
+      Math.round(rect.width / 2 - cx * planZoom),
+      Math.round(rect.height / 2 - cy * planZoom),
+      planZoom,
+    );
+  }
+
+  function openFocusEditor(id: string) {
+    const blk = doc.canvas.blocks[id];
+    if (!blk || blk.type !== 'text') return;
+    loadTextBlock();
+    selectedId = id;
+    focusBlockId = id;
+  }
+
+  function semanticSummary(id: string, blk: CanvasBlock): { icon: string; badge: string; title: string; subtitle: string } {
+    switch (blk.type) {
+      case 'text': {
+        const raw = doc.markdown_blocks[id] ?? '';
+        const lines = raw
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean);
+        const first = (lines[0] ?? 'Note texte')
+          .replace(/^#{1,6}\s+/, '')
+          .replace(/^[-*+]\s+/, '')
+          .replace(/^\d+\.\s+/, '');
+        const title = first.length > 52 ? `${first.slice(0, 51)}…` : first;
+        return {
+          icon: '📝',
+          badge: 'Texte',
+          title,
+          subtitle: lines.length > 1 ? `${lines.length} lignes · glisser ou toucher ✎` : 'Glisser ou toucher ✎',
+        };
+      }
+      case 'image':
+        return {
+          icon: '🖼️',
+          badge: 'Image',
+          title: blk.caption || blk.alt || 'Image',
+          subtitle: 'Glisser pour déplacer',
+        };
+      case 'bookmark':
+        return {
+          icon: '🔗',
+          badge: 'Lien',
+          title: blk.title || blk.site_name || blk.url,
+          subtitle: blk.site_name || blk.url,
+        };
+      case 'video':
+        return {
+          icon: '🎬',
+          badge: 'Vidéo',
+          title: blk.title || blk.provider || 'Vidéo',
+          subtitle: blk.provider || 'Vidéo locale',
+        };
+      case 'pdf':
+        return {
+          icon: '📄',
+          badge: 'PDF',
+          title: blk.title || 'Document.pdf',
+          subtitle: blk.page_count ? `${blk.page_count} page(s)` : 'Document PDF',
+        };
+    }
+  }
+
+  const semanticSummaries = $derived.by(() => {
+    const out: Record<string, { icon: string; badge: string; title: string; subtitle: string }> = {};
+    if (isSemanticOverview) {
+      for (const [id, blk] of blockList) {
+        out[id] = semanticSummary(id, blk);
+      }
+    }
+    return out;
+  });
+
+  function startSemanticTileDrag(id: string, blk: CanvasBlock, event: PointerEvent) {
+    if (event.button !== 0) return;
+    event.stopPropagation();
+    if (connectMode) {
+      selectBlock(id);
+      return;
+    }
+    const sx = event.clientX;
+    const sy = event.clientY;
+    const origX = blk.x;
+    const origY = blk.y;
+    let moved = false;
+    let rafId: number | null = null;
+    let latestX = origX;
+    let latestY = origY;
+
+    const flushFrame = () => {
+      rafId = null;
+      stageLiveBlock(id, { x: latestX, y: latestY });
+    };
+
+    const onMove = (ev: PointerEvent) => {
+      const dx = (ev.clientX - sx) / viewport.zoom;
+      const dy = (ev.clientY - sy) / viewport.zoom;
+      if (Math.hypot(ev.clientX - sx, ev.clientY - sy) > 5) moved = true;
+      latestX = Math.round(origX + dx);
+      latestY = Math.round(origY + dy);
+      if (rafId === null) rafId = requestAnimationFrame(flushFrame);
+    };
+
+    const onUp = () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+        if (moved) stageLiveBlock(id, { x: latestX, y: latestY });
+      }
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      if (moved) {
+        commitLiveBlock();
+      } else {
+        selectBlock(id);
+      }
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
   }
 
   function blockTypeLabel(blk: CanvasBlock): string {
@@ -818,16 +988,34 @@
     window.addEventListener('pointercancel', onUp);
   }
 
+  let lastWheelTarget: EventTarget | null = null;
+  let lastWheelScrollable = false;
+
   function canScrollTarget(target: EventTarget | null, deltaY: number): boolean {
+    if (target && target === lastWheelTarget && !lastWheelScrollable) {
+      return false;
+    }
     let el = target as HTMLElement | null;
+    let hasScrollable = false;
     while (el && el !== stageEl) {
       const style = getComputedStyle(el);
       if (/(auto|scroll)/.test(style.overflowY) && el.scrollHeight > el.clientHeight) {
-        if (deltaY < 0 && el.scrollTop > 0) return true;
-        if (deltaY > 0 && el.scrollTop + el.clientHeight < el.scrollHeight - 1) return true;
+        hasScrollable = true;
+        if (deltaY < 0 && el.scrollTop > 0) {
+          lastWheelTarget = target;
+          lastWheelScrollable = true;
+          return true;
+        }
+        if (deltaY > 0 && el.scrollTop + el.clientHeight < el.scrollHeight - 1) {
+          lastWheelTarget = target;
+          lastWheelScrollable = true;
+          return true;
+        }
       }
       el = el.parentElement;
     }
+    lastWheelTarget = target;
+    lastWheelScrollable = hasScrollable;
     return false;
   }
 
@@ -944,6 +1132,7 @@
       spaceHeld = true;
     }
     if (e.key === 'Escape') {
+      focusBlockId = null;
       edgeLabelDialog = null;
       cancelConnect();
       selectedEdgeId = null;
@@ -1043,7 +1232,39 @@
     {/each}
 
     {#each blockList as [id, block] (id)}
-      {#if block.type === 'text'}
+      {#if isSemanticOverview}
+        <div
+          class={[
+            'semantic-tile',
+            selectedId === id && 'selected',
+            connectMode && connectFromId === id && 'connect-source',
+            connectMode && connectFromId !== id && 'connect-target',
+          ]}
+          data-block-id={id}
+          role="button"
+          tabindex="0"
+          style={`transform: translate(${block.x}px, ${block.y}px); width: ${block.w}px; min-height: ${block.h ?? 130}px; z-index: ${block.z};`}
+          onpointerdown={(e) => startSemanticTileDrag(id, block, e)}
+          ondblclick={(e) => {
+            e.stopPropagation();
+            if (block.type === 'text') openFocusEditor(id);
+            else centerOnBlock(id, 1);
+          }}
+          onkeydown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              selectBlock(id);
+            }
+          }}
+        >
+          <div class="semantic-head">
+            <span class="semantic-icon">{semanticSummaries[id]?.icon}</span>
+            <span class="semantic-badge">{semanticSummaries[id]?.badge}</span>
+          </div>
+          <div class="semantic-title">{semanticSummaries[id]?.title}</div>
+          <div class="semantic-sub">{semanticSummaries[id]?.subtitle}</div>
+        </div>
+      {:else if block.type === 'text'}
         {#if TextBlockComp}
           <TextBlockComp
             {id}
@@ -1051,6 +1272,8 @@
             markdown={doc.markdown_blocks[id] ?? ''}
             zoom={viewport.zoom}
             selected={selectedId === id}
+            fullscreen={focusBlockId === id}
+            onExitFocus={() => (focusBlockId = null)}
             onSelect={selectBlock}
             onMove={(bid, x, y) => stageLiveBlock(bid, { x, y })}
             onResizeWidth={(bid, w) => stageLiveBlock(bid, { w })}
@@ -1150,6 +1373,10 @@
     <div class="mode-banner" role="status">
       <span>Déplacement de la toile — glissez puis relâchez</span>
     </div>
+  {:else if isSemanticOverview && !connectMode && !selectedEdge && !selectedId}
+    <div class="mode-banner" role="status">
+      <span>Vue Plan ({Math.round(viewport.zoom * 100)} %) — glissez les tuiles allégées</span>
+    </div>
   {:else if connectMode}
     <div class="mode-banner" role="status">
       <span>{connectFromId ? 'Touchez ou cliquez sur le bloc cible pour tracer la flèche' : 'Touchez ou cliquez sur le bloc de départ'}</span>
@@ -1173,6 +1400,9 @@
       aria-label="Actions sur le bloc sélectionné"
     >
       <span class="bar-label">{blockTypeLabel(selectedBlock)}</span>
+      {#if selectedBlock.type === 'text'}
+        <button type="button" class="primary-chip" onclick={() => selectedId && openFocusEditor(selectedId)}>✎ Éditer</button>
+      {/if}
       <button type="button" onclick={() => selectedId && startConnectFrom(selectedId)}>↗ Flèche</button>
       {#if selectedBlock.type === 'image'}
         <button type="button" onclick={() => void openSelectedImage(selectedBlock)}>⤢ Agrandir</button>
@@ -1192,6 +1422,7 @@
     <button type="button" onclick={() => fileInputEl?.click()}>+ Média</button>
     <button type="button" onclick={() => { urlError = null; urlDialogOpen = true; }}>+ Lien</button>
     <button type="button" class={connectMode ? 'active' : undefined} onclick={toggleConnectMode}>↗ Flèche</button>
+    <button type="button" class={isSemanticOverview ? 'active' : undefined} onclick={togglePlanView} title="Basculer entre la vue Plan allégée et le zoom normal">⊞ Plan</button>
     <span class="divider"></span>
     <button type="button" onclick={() => updateViewport(viewport.x, viewport.y, Math.max(0.25, Number((viewport.zoom - 0.1).toFixed(2))))}>−</button>
     <button type="button" onclick={() => updateViewport(0, 0, 1)}>{Math.round(viewport.zoom * 100)}%</button>
@@ -1487,6 +1718,133 @@
     background: var(--bg-surface);
     color: var(--text-muted);
     font-size: 0.82rem;
+  }
+
+  .semantic-tile {
+    position: absolute;
+    left: 0;
+    top: 0;
+    border: 2px solid var(--border-subtle);
+    border-radius: 18px;
+    background: var(--bg-surface);
+    box-shadow: var(--shadow-card);
+    padding: 0.95rem 1.05rem;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 0.35rem;
+    cursor: grab;
+    user-select: none;
+  }
+
+  .semantic-tile:active {
+    cursor: grabbing;
+  }
+
+  .semantic-tile.selected {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 4px var(--accent-soft), var(--shadow-card);
+  }
+
+  .semantic-tile.connect-source {
+    border-color: var(--accent);
+    border-style: dashed;
+  }
+
+  .semantic-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+  }
+
+  .semantic-icon {
+    font-size: 1.55rem;
+    line-height: 1;
+  }
+
+  .semantic-badge {
+    font-size: 0.8rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--accent);
+    background: var(--accent-soft);
+    padding: 0.18rem 0.55rem;
+    border-radius: 999px;
+  }
+
+  .semantic-title {
+    font-size: 1.25rem;
+    font-weight: 800;
+    line-height: 1.25;
+    color: var(--text-primary);
+    overflow-wrap: anywhere;
+  }
+
+  .semantic-sub {
+    font-size: 0.88rem;
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .block-action-bar button.primary-chip {
+    background: var(--accent);
+    color: var(--accent-fg);
+    border-color: var(--accent);
+    font-weight: 600;
+  }
+
+  .focus-sheet {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg-surface);
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+
+  .focus-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0.65rem 0.9rem;
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+  }
+
+  .focus-back,
+  .focus-done {
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-canvas);
+    color: var(--text-primary);
+    border-radius: 10px;
+    padding: 0.4rem 0.75rem;
+    font-size: 0.86rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .focus-done {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-fg);
+  }
+
+  .focus-body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .focus-loading {
+    padding: 1.2rem;
+    color: var(--text-muted);
   }
 
   @media (max-width: 768px) {

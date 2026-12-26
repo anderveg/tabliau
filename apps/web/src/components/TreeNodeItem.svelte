@@ -13,6 +13,7 @@
     onShareNode: (node: TreeNode) => void;
     onRenameNode: (node: TreeNode) => void;
     onDeleteNode: (node: TreeNode) => void;
+    onExportNode: (node: TreeNode) => void;
   }
 
   let {
@@ -26,6 +27,7 @@
     onShareNode,
     onRenameNode,
     onDeleteNode,
+    onExportNode,
   }: Props = $props();
 
   let expanded = $state(true);
@@ -86,8 +88,19 @@
       {/if}
     </button>
 
-    {#if node.access !== 'read'}
-      <div class="row-actions">
+    <div class="row-actions">
+      {#if node.kind === 'notebook'}
+        <button
+          type="button"
+          class="mini-btn"
+          aria-label={`Exporter ${node.title}`}
+          title="Exporter ce carnet"
+          onclick={() => onExportNode(node)}
+        >
+          ⤓
+        </button>
+      {/if}
+      {#if node.access !== 'read'}
         {#if node.kind === 'notebook'}
           <button
             type="button"
@@ -142,8 +155,8 @@
         >
           ×
         </button>
-      </div>
-    {/if}
+      {/if}
+    </div>
   </div>
 
   {#if expanded && hasChildren}
@@ -160,6 +173,7 @@
           {onShareNode}
           {onRenameNode}
           {onDeleteNode}
+          {onExportNode}
         />
       {/each}
     </div>
@@ -258,18 +272,23 @@
   }
 
   .row-actions {
-    display: none;
+    display: flex;
     gap: 0.2rem;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 120ms ease;
   }
 
   .tree-row:hover .row-actions,
   .tree-row:focus-within .row-actions {
-    display: flex;
+    opacity: 1;
+    pointer-events: auto;
   }
 
   @media (hover: none) {
     .row-actions {
-      display: flex;
+      opacity: 1;
+      pointer-events: auto;
     }
   }
 

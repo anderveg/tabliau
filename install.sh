@@ -27,8 +27,7 @@ echo "Toutes les dépendances (git, curl, cargo, node, npm) sont présentes."
 # Récupération ou mise à jour des sources
 if [ -d "$INSTALL_DIR/.git" ]; then
     echo "Mise à jour du dépôt existant dans $INSTALL_DIR..."
-    git -C "$INSTALL_DIR" fetch origin
-    git -C "$INSTALL_DIR" reset --hard origin/master
+    git -C "$INSTALL_DIR" pull --ff-only
 else
     echo "Clonage du dépôt $REPO dans $INSTALL_DIR..."
     mkdir -p "$(dirname "$INSTALL_DIR")"
@@ -38,11 +37,11 @@ fi
 cd "$INSTALL_DIR"
 
 echo "Construction du frontend (apps/web)..."
-npm install --prefix apps/web
+npm ci --prefix apps/web
 npm run build --prefix apps/web
 
-echo "Compilation du serveur et des binaires Rust..."
-cargo build --release
+echo "Compilation du serveur Rust..."
+cargo build --release --locked -p tabliau-server
 
 echo "Installation des binaires..."
 mkdir -p "$BIN_DIR"

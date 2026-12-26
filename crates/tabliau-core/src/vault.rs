@@ -2,12 +2,13 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
-use crate::assets::{list_assets, store_asset};
+use crate::assets::{list_assets, store_asset, store_asset_from_file};
 use crate::error::{Result, TabliauError};
 use crate::fs_atomic::{
     resolve_safe_node_path, resolve_safe_rel_path, slugify, write_atomic, write_atomic_fast,
@@ -19,6 +20,45 @@ use crate::model::{
     ShareEntry, VaultMeta, SCHEMA_VERSION,
 };
 use crate::sync::{is_node_synced_at, record_tombstones};
+
+type CorruptLogKey = (PathBuf, Option<SystemTime>);
+
+fn log_corrupt_once(path: &Path, kind: &str, err: &str) {
+    static SEEN: OnceLock<Mutex<HashSet<CorruptLogKey>>> = OnceLock::new();
+    let mtime = fs::metadata(path).and_then(|m| m.modified()).ok();
+    let key = (path.to_path_buf(), mtime);
+    let cache = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 1024 {
+            guard.clear();
+        }
+        if !guard.insert(key) {
+            return;
+        }
+    }
+    eprintln!("tabliau: {kind} corrompu ({}): {err}", path.display());
+}
+
+fn should_fsync_page(page_dir: &Path, durable: bool) -> bool {
+    const FSYNC_INTERVAL: Duration = Duration::from_secs(600);
+    static LAST_FSYNC: OnceLock<Mutex<HashMap<PathBuf, Instant>>> = OnceLock::new();
+    let map = LAST_FSYNC.get_or_init(|| Mutex::new(HashMap::new()));
+    let now = Instant::now();
+    let Ok(mut guard) = map.lock() else {
+        return durable;
+    };
+    if guard.len() > 4096 {
+        guard.retain(|_, t| now.duration_since(*t) < FSYNC_INTERVAL);
+    }
+    let due = durable
+        || guard
+            .get(page_dir)
+            .is_none_or(|prev| now.duration_since(*prev) >= FSYNC_INTERVAL);
+    if due {
+        guard.insert(page_dir.to_path_buf(), now);
+    }
+    due
+}
 
 /// Nature d'un nœud dans l'arborescence du coffre.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -355,12 +395,12 @@ impl Vault {
                 Ok(raw_canvas) => match serde_json::from_str::<CanvasDoc>(&raw_canvas) {
                     Ok(c) => Some(c),
                     Err(e) => {
-                        eprintln!("tabliau: canvas.json corrompu ({rel_path}): {e}");
+                        log_corrupt_once(&canvas_path, "canvas.json", &e.to_string());
                         None
                     }
                 },
                 Err(e) => {
-                    eprintln!("tabliau: lecture canvas.json impossible ({rel_path}): {e}");
+                    log_corrupt_once(&canvas_path, "canvas.json", &e.to_string());
                     None
                 }
             }
@@ -374,23 +414,36 @@ impl Vault {
     }
 
     /// Sauvegarde atomiquement `_node.toml`, `index.md` et `canvas.json` (skip si inchangé).
-    pub fn save_page(&self, rel_path: &str, doc: &mut PageDoc) -> Result<()> {
+    /// Retourne `Ok(true)` si au moins un fichier a été modifié sur disque.
+    pub fn save_page(&self, rel_path: &str, doc: &mut PageDoc) -> Result<bool> {
+        self.save_page_durable(rel_path, doc, false)
+    }
+
+    /// Variante de `save_page` permettant de forcer un `fsync` durable (`durable = true` à la fermeture, ou toutes les 10 min).
+    pub fn save_page_durable(
+        &self,
+        rel_path: &str,
+        doc: &mut PageDoc,
+        durable: bool,
+    ) -> Result<bool> {
         let page_dir = resolve_safe_node_path(&self.root, rel_path)?;
         fs::create_dir_all(&page_dir)?;
+
+        let meta_path = page_dir.join("_node.toml");
+        let existing_meta = read_node_meta_checked(&meta_path)?;
 
         if let Some(t) = doc.title.as_deref() {
             doc.title = Some(sanitize_title(t));
         }
 
         let md_str = serialize_index_md(doc);
-        let md_changed = write_atomic_fast(&page_dir.join("index.md"), md_str.as_bytes())?;
+        let md_path = page_dir.join("index.md");
+        let md_changed = write_atomic_fast(&md_path, md_str.as_bytes())?;
 
         doc.canvas.schema_version = SCHEMA_VERSION;
         let canvas_bytes = serde_json::to_vec(&doc.canvas)?;
-        let canvas_changed = write_atomic_fast(&page_dir.join("canvas.json"), &canvas_bytes)?;
-
-        let meta_path = page_dir.join("_node.toml");
-        let existing_meta = read_optional_node_meta(&meta_path);
+        let canvas_path = page_dir.join("canvas.json");
+        let canvas_changed = write_atomic_fast(&canvas_path, &canvas_bytes)?;
 
         let now = Utc::now();
         let meta = doc.meta.get_or_insert_with(|| NodeMeta {
@@ -427,18 +480,51 @@ impl Vault {
         };
 
         if md_changed || canvas_changed || meta_differs {
+            let do_fsync = should_fsync_page(&page_dir, durable);
+            if do_fsync {
+                if md_changed {
+                    write_atomic(&md_path, md_str.as_bytes())?;
+                }
+                if canvas_changed {
+                    write_atomic(&canvas_path, &canvas_bytes)?;
+                }
+            }
             meta.updated_at = Some(now);
             let toml_str = toml::to_string_pretty(meta)?;
-            write_atomic(&meta_path, toml_str.as_bytes())?;
+            if meta_differs || do_fsync {
+                write_atomic(&meta_path, toml_str.as_bytes())?;
+            } else {
+                write_atomic_fast(&meta_path, toml_str.as_bytes())?;
+            }
+            return Ok(true);
         }
 
-        Ok(())
+        if durable && should_fsync_page(&page_dir, true) {
+            if md_path.exists() {
+                if let Ok(f) = File::open(&md_path) {
+                    let _ = f.sync_all();
+                }
+            }
+            if canvas_path.exists() {
+                if let Ok(f) = File::open(&canvas_path) {
+                    let _ = f.sync_all();
+                }
+            }
+        }
+
+        Ok(false)
     }
 
     /// Lit les métadonnées `_node.toml` d'un nœud si présentes.
     pub fn load_node_meta(&self, rel_path: &str) -> Result<Option<NodeMeta>> {
         let dir = resolve_safe_node_path(&self.root, rel_path)?;
         Ok(read_optional_node_meta(&dir.join("_node.toml")))
+    }
+
+    /// Lit les métadonnées `_node.toml` en échouant explicitement si le fichier existe mais est corrompu.
+    pub fn load_node_meta_checked(&self, rel_path: &str) -> Result<Option<NodeMeta>> {
+        let dir = resolve_safe_node_path(&self.root, rel_path)?;
+        read_node_meta_checked(&dir.join("_node.toml"))
     }
 
     /// Définit le drapeau de synchronisation sélective (`Some(true)`, `Some(false)` ou `None` hérité).
@@ -573,14 +659,22 @@ impl Vault {
         let assets = list_assets(&page_dir)?;
         let now = SystemTime::now();
         let min_age = Duration::from_secs(min_age_secs);
+        let combined_md = if assets.is_empty() || doc.markdown_blocks.is_empty() {
+            String::new()
+        } else {
+            let total_len: usize = doc.markdown_blocks.values().map(|s| s.len() + 1).sum();
+            let mut buf = String::with_capacity(total_len);
+            for md in doc.markdown_blocks.values() {
+                buf.push_str(md);
+                buf.push('\n');
+            }
+            buf
+        };
         let mut removed = Vec::new();
 
         for asset_rel in assets {
             if referenced.contains(&asset_rel)
-                || doc
-                    .markdown_blocks
-                    .values()
-                    .any(|md| md.contains(&asset_rel))
+                || (!combined_md.is_empty() && combined_md.contains(&asset_rel))
             {
                 continue;
             }
@@ -679,15 +773,22 @@ impl Vault {
 
     /// Indique si au moins un nœud du coffre porte des métadonnées d'ACL (`owner` ou `shared_with`).
     pub fn has_acl_metadata(&self) -> bool {
-        fn walk_dir(dir: &Path) -> bool {
+        const MAX_WALK_DEPTH: usize = 64;
+        fn walk_dir(dir: &Path, depth: usize) -> bool {
+            if depth > MAX_WALK_DEPTH {
+                return false;
+            }
             let Ok(entries) = fs::read_dir(dir) else {
                 return false;
             };
             for entry in entries.flatten() {
-                let path = entry.path();
-                if !path.is_dir() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() || !ft.is_dir() {
                     continue;
                 }
+                let path = entry.path();
                 let name = entry.file_name();
                 let name_str = name.to_string_lossy();
                 if name_str.starts_with('.') || name_str == "assets" {
@@ -698,29 +799,34 @@ impl Vault {
                         return true;
                     }
                 }
-                if walk_dir(&path) {
+                if walk_dir(&path, depth + 1) {
                     return true;
                 }
             }
             false
         }
-        walk_dir(&self.root)
+        walk_dir(&self.root, 0)
     }
 
     /// Retire toutes les références ACL (`owner` et `shared_with`) d'un utilisateur supprimé.
     pub fn purge_user_references(&self, username: &str) -> Result<usize> {
+        const MAX_WALK_DEPTH: usize = 64;
         let target = username.trim().to_ascii_lowercase();
         if target.is_empty() {
             return Ok(0);
         }
-        fn walk_dir(dir: &Path, target: &str) -> Result<usize> {
+        fn walk_dir(dir: &Path, target: &str, depth: usize) -> Result<usize> {
+            if depth > MAX_WALK_DEPTH {
+                return Ok(0);
+            }
             let mut updated = 0usize;
             for entry in fs::read_dir(dir)? {
                 let entry = entry?;
-                let path = entry.path();
-                if !path.is_dir() {
+                let ft = entry.file_type()?;
+                if ft.is_symlink() || !ft.is_dir() {
                     continue;
                 }
+                let path = entry.path();
                 let name = entry.file_name();
                 let name_str = name.to_string_lossy();
                 if name_str.starts_with('.') || name_str == "assets" {
@@ -750,11 +856,11 @@ impl Vault {
                         updated += 1;
                     }
                 }
-                updated += walk_dir(&path, target)?;
+                updated += walk_dir(&path, target, depth + 1)?;
             }
             Ok(updated)
         }
-        walk_dir(&self.root, &target)
+        walk_dir(&self.root, &target, 0)
     }
 
     /// Définit le propriétaire (`owner`) d'un nœud.
@@ -881,6 +987,23 @@ impl Vault {
             return Err(TabliauError::NotFound(rel_path.to_string()));
         }
         store_asset(&page_dir, bytes, ext, prefix)
+    }
+
+    /// Stocke un asset depuis un fichier temporaire sur disque sans le recharger en RAM.
+    pub fn store_page_asset_from_file(
+        &self,
+        rel_path: &str,
+        tmp_file: &Path,
+        sha256_hex: &str,
+        ext: &str,
+        prefix: Option<&str>,
+    ) -> Result<String> {
+        let page_dir = resolve_safe_node_path(&self.root, rel_path)?;
+        if !page_dir.join("index.md").exists() {
+            let _ = fs::remove_file(tmp_file);
+            return Err(TabliauError::NotFound(rel_path.to_string()));
+        }
+        store_asset_from_file(&page_dir, tmp_file, sha256_hex, ext, prefix)
     }
 
     /// Résout le chemin sur disque d'un asset stocké dans `<page>/assets/` en vérifiant sa sûreté.
@@ -1033,6 +1156,18 @@ fn read_markdown_title_fast(path: &Path) -> Option<String> {
     None
 }
 
+pub(crate) fn read_node_meta_checked(path: &Path) -> Result<Option<NodeMeta>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(path)?;
+    let meta: NodeMeta = toml::from_str(&raw).map_err(|e| {
+        eprintln!("tabliau: _node.toml corrompu ({}): {e}", path.display());
+        TabliauError::InvalidFormat("métadonnées _node.toml corrompues pour ce nœud".to_string())
+    })?;
+    Ok(Some(meta))
+}
+
 pub(crate) fn read_optional_node_meta(path: &Path) -> Option<NodeMeta> {
     if !path.exists() {
         return None;
@@ -1041,12 +1176,12 @@ pub(crate) fn read_optional_node_meta(path: &Path) -> Option<NodeMeta> {
         Ok(raw) => match toml::from_str(&raw) {
             Ok(meta) => Some(meta),
             Err(e) => {
-                eprintln!("tabliau: _node.toml corrompu ({}): {e}", path.display());
+                log_corrupt_once(path, "_node.toml", &e.to_string());
                 None
             }
         },
         Err(e) => {
-            eprintln!("tabliau: lecture _node.toml impossible ({}): {e}", path.display());
+            log_corrupt_once(path, "_node.toml", &e.to_string());
             None
         }
     }
@@ -1294,5 +1429,41 @@ mod tests {
         let removed = vault.gc_all_assets(0).unwrap();
         assert_eq!(removed, 2);
         assert_eq!(vault.gc_all_assets(0).unwrap(), 0);
+    }
+
+    #[test]
+    fn save_page_refuses_corrupted_node_toml() {
+        let tmp = tempdir().unwrap();
+        let vault = Vault::open_or_init(tmp.path()).unwrap();
+        let nb = vault.create_container(None, "Notes").unwrap();
+        let mut created = vault.create_page(&nb.rel_path, "Page").unwrap();
+        vault
+            .set_node_sharing(
+                &created.rel_path,
+                vec![ShareEntry {
+                    username: "alice".to_string(),
+                    access: ShareAccess::Write,
+                }],
+            )
+            .unwrap();
+
+        let meta_path = vault.root().join(&created.rel_path).join("_node.toml");
+        fs::write(&meta_path, "not = [valid toml").unwrap();
+
+        assert!(vault.load_node_meta_checked(&created.rel_path).is_err());
+        assert!(vault.save_page(&created.rel_path, &mut created.doc).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acl_walkers_ignore_symlink_loops() {
+        let tmp = tempdir().unwrap();
+        let vault = Vault::open_or_init(tmp.path()).unwrap();
+        let nb = vault.create_container(None, "Notes").unwrap();
+        std::os::unix::fs::symlink(vault.root(), vault.root().join(&nb.rel_path).join("loop"))
+            .unwrap();
+
+        assert!(!vault.has_acl_metadata());
+        assert_eq!(vault.purge_user_references("alice").unwrap(), 0);
     }
 }

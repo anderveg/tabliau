@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::{Component, Path};
@@ -174,7 +174,7 @@ fn load_hash_cache(vault: &Vault) -> BTreeMap<String, CachedHash> {
 fn save_hash_cache(vault: &Vault, cache: &BTreeMap<String, CachedHash>) {
     let path = vault.root().join(".tabliau").join("hash_cache.json");
     if let Ok(json) = serde_json::to_string(cache) {
-        let _ = write_atomic(&path, json.as_bytes());
+        let _ = crate::fs_atomic::write_atomic_fast(&path, json.as_bytes());
     }
 }
 
@@ -332,7 +332,7 @@ fn sync_file_url(base: &str, rel_path: &str) -> Result<url::Url> {
     Ok(u)
 }
 
-fn prune_empty_parents(root: &Path, file_path: &Path) {
+pub fn prune_empty_parents(root: &Path, file_path: &Path) {
     let mut cur = file_path.parent();
     while let Some(dir) = cur {
         if dir == root {
@@ -364,6 +364,24 @@ fn is_starter_only_manifest(manifest: &SyncManifest) -> bool {
         .all(|k| STARTER_PATHS.contains(&k.as_str()))
 }
 
+fn is_node_synced_cached(
+    root: &Path,
+    rel_path: &str,
+    cache: &mut HashMap<String, bool>,
+) -> bool {
+    let dir_key = Path::new(rel_path)
+        .parent()
+        .and_then(|p| p.to_str())
+        .unwrap_or("")
+        .to_string();
+    if let Some(&cached) = cache.get(&dir_key) {
+        return cached;
+    }
+    let val = is_node_synced_at(root, rel_path);
+    cache.insert(dir_key, val);
+    val
+}
+
 /// Synchronise le coffre local avec un serveur `tabliau-server` distant.
 pub async fn sync_with_remote(
     vault: &Vault,
@@ -377,9 +395,11 @@ pub async fn sync_with_remote(
         ));
     }
 
+    let ua = format!("Tabliau/{}", crate::VERSION);
     let client = Client::builder()
-        .timeout(Duration::from_secs(30))
-        .user_agent("Tabliau/0.0.1")
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(60))
+        .user_agent(ua)
         .build()
         .map_err(|e| TabliauError::InvalidFormat(e.to_string()))?;
 
@@ -428,117 +448,170 @@ pub async fn sync_with_remote(
     }
 
     let plan = compute_sync_plan(&local_manifest, &remote_manifest);
+    let mut sync_cache: HashMap<String, bool> = HashMap::new();
+
+    const SYNC_CONCURRENCY: usize = 4;
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(SYNC_CONCURRENCY));
 
     let mut uploaded = 0usize;
+    let mut upload_set = tokio::task::JoinSet::new();
     for rel_path in &plan.to_upload {
         if !is_syncable_rel_path(rel_path) {
             continue;
         }
-        let disk_path = resolve_safe_rel_path(vault.root(), rel_path)?;
-        let meta = tokio::fs::metadata(&disk_path).await?;
-        if meta.len() > MAX_SYNC_FILE_BYTES {
-            return Err(TabliauError::InvalidFormat(format!(
-                "fichier trop volumineux pour la synchronisation (> 100 Mo) : {rel_path}"
-            )));
-        }
-        let file = tokio::fs::File::open(&disk_path).await?;
-        let put_resp = attach_auth(
-            client
-                .put(sync_file_url(base, rel_path)?)
-                .header(reqwest::header::CONTENT_LENGTH, meta.len())
-                .body(reqwest::Body::from(file)),
-            token,
-        )
-        .send()
-        .await
-        .map_err(|e| TabliauError::InvalidFormat(format!("échec upload {rel_path} : {e}")))?;
-        if !put_resp.status().is_success() {
-            return Err(TabliauError::InvalidFormat(format!(
-                "échec upload {rel_path} : HTTP {}",
-                put_resp.status()
-            )));
-        }
+        let rel_path = rel_path.clone();
+        let permit = std::sync::Arc::clone(&sem)
+            .acquire_owned()
+            .await
+            .map_err(|e| TabliauError::InvalidFormat(e.to_string()))?;
+        let client = client.clone();
+        let root = vault.root().to_path_buf();
+        let base = base.to_string();
+        let token = token.map(str::to_string);
+        upload_set.spawn(async move {
+            let _permit = permit;
+            tokio::time::timeout(Duration::from_secs(600), async move {
+                let disk_path = resolve_safe_rel_path(&root, &rel_path)?;
+                let meta = tokio::fs::metadata(&disk_path).await?;
+                if meta.len() > MAX_SYNC_FILE_BYTES {
+                    return Err(TabliauError::InvalidFormat(format!(
+                        "fichier trop volumineux pour la synchronisation (> 100 Mo) : {rel_path}"
+                    )));
+                }
+                let file = tokio::fs::File::open(&disk_path).await?;
+                let put_resp = attach_auth(
+                    client
+                        .put(sync_file_url(&base, &rel_path)?)
+                        .header(reqwest::header::CONTENT_LENGTH, meta.len())
+                        .body(reqwest::Body::from(file)),
+                    token.as_deref(),
+                )
+                .send()
+                .await
+                .map_err(|e| TabliauError::InvalidFormat(format!("échec upload {rel_path} : {e}")))?;
+                if !put_resp.status().is_success() {
+                    return Err(TabliauError::InvalidFormat(format!(
+                        "échec upload {rel_path} : HTTP {}",
+                        put_resp.status()
+                    )));
+                }
+                Ok::<_, TabliauError>(())
+            })
+            .await
+            .map_err(|_| TabliauError::InvalidFormat("délai d'upload dépassé".to_string()))?
+        });
+    }
+    while let Some(res) = upload_set.join_next().await {
+        res.map_err(|e| TabliauError::InvalidFormat(format!("tâche upload : {e}")))??;
         uploaded += 1;
     }
 
     let mut downloaded = 0usize;
+    let mut download_set = tokio::task::JoinSet::new();
     for rel_path in &plan.to_download {
-        if !is_syncable_rel_path(rel_path) || !is_node_synced_at(vault.root(), rel_path) {
+        if !is_syncable_rel_path(rel_path)
+            || !is_node_synced_cached(vault.root(), rel_path, &mut sync_cache)
+        {
             continue;
         }
-        let mut get_resp = attach_auth(client.get(sync_file_url(base, rel_path)?), token)
-            .send()
+        let rel_path = rel_path.clone();
+        let permit = std::sync::Arc::clone(&sem)
+            .acquire_owned()
             .await
-            .map_err(|e| TabliauError::InvalidFormat(format!("échec download {rel_path} : {e}")))?;
-        if !get_resp.status().is_success() {
-            return Err(TabliauError::InvalidFormat(format!(
-                "échec download {rel_path} : HTTP {}",
-                get_resp.status()
-            )));
-        }
-
-        let disk_path = resolve_safe_rel_path(vault.root(), rel_path)?;
-        let parent = disk_path
-            .parent()
-            .ok_or_else(|| TabliauError::InvalidPath(rel_path.clone()))?;
-        tokio::fs::create_dir_all(parent).await?;
-        let tmp_name = format!(
-            ".{}.tabliau.tmp.{}",
-            disk_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("sync"),
-            new_ulid()
-        );
-        let tmp_path = parent.join(tmp_name);
-        let mut total_written: u64 = 0;
-        let mut hasher = Sha256::new();
-
-        let stream_res: Result<()> = async {
-            let mut file = tokio::fs::File::create(&tmp_path).await?;
-            while let Some(chunk) = get_resp
-                .chunk()
-                .await
-                .map_err(|e| TabliauError::InvalidFormat(format!("lecture {rel_path} : {e}")))?
-            {
-                total_written = total_written.saturating_add(chunk.len() as u64);
-                if total_written > MAX_SYNC_FILE_BYTES {
+            .map_err(|e| TabliauError::InvalidFormat(e.to_string()))?;
+        let client = client.clone();
+        let root = vault.root().to_path_buf();
+        let base = base.to_string();
+        let token = token.map(str::to_string);
+        let expected = remote_manifest.files.get(&rel_path).cloned();
+        download_set.spawn(async move {
+            let _permit = permit;
+            tokio::time::timeout(Duration::from_secs(600), async move {
+                let mut get_resp = attach_auth(client.get(sync_file_url(&base, &rel_path)?), token.as_deref())
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        TabliauError::InvalidFormat(format!("échec download {rel_path} : {e}"))
+                    })?;
+                if !get_resp.status().is_success() {
                     return Err(TabliauError::InvalidFormat(format!(
-                        "fichier distant trop volumineux (> 100 Mo) : {rel_path}"
+                        "échec download {rel_path} : HTTP {}",
+                        get_resp.status()
                     )));
                 }
-                hasher.update(&chunk);
-                file.write_all(&chunk).await?;
-            }
-            file.flush().await?;
-            file.sync_all().await?;
-            Ok(())
-        }
-        .await;
 
-        if let Err(err) = stream_res {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            return Err(err);
-        }
-        if let Some(expected) = remote_manifest.files.get(rel_path) {
-            let actual_sha = crate::fs_atomic::encode_hex(&hasher.finalize());
-            if total_written != expected.size || actual_sha != expected.sha256 {
-                let _ = tokio::fs::remove_file(&tmp_path).await;
-                return Err(TabliauError::InvalidFormat(format!(
-                    "intégrité invalide après téléchargement : {rel_path}"
-                )));
-            }
-        }
-        if let Err(err) = tokio::fs::rename(&tmp_path, &disk_path).await {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            return Err(err.into());
-        }
+                let disk_path = resolve_safe_rel_path(&root, &rel_path)?;
+                let parent = disk_path
+                    .parent()
+                    .ok_or_else(|| TabliauError::InvalidPath(rel_path.clone()))?;
+                tokio::fs::create_dir_all(parent).await?;
+                let tmp_name = format!(
+                    ".{}.tabliau.tmp.{}",
+                    disk_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("sync"),
+                    new_ulid()
+                );
+                let tmp_path = parent.join(tmp_name);
+                let mut total_written: u64 = 0;
+                let mut hasher = Sha256::new();
+
+                let stream_res: Result<()> = async {
+                    let mut file = tokio::fs::File::create(&tmp_path).await?;
+                    while let Some(chunk) = get_resp
+                        .chunk()
+                        .await
+                        .map_err(|e| TabliauError::InvalidFormat(format!("lecture {rel_path} : {e}")))?
+                    {
+                        total_written = total_written.saturating_add(chunk.len() as u64);
+                        if total_written > MAX_SYNC_FILE_BYTES {
+                            return Err(TabliauError::InvalidFormat(format!(
+                                "fichier distant trop volumineux (> 100 Mo) : {rel_path}"
+                            )));
+                        }
+                        hasher.update(&chunk);
+                        file.write_all(&chunk).await?;
+                    }
+                    file.flush().await?;
+                    file.sync_all().await?;
+                    Ok(())
+                }
+                .await;
+
+                if let Err(err) = stream_res {
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    return Err(err);
+                }
+                if let Some(expected) = expected {
+                    let actual_sha = crate::fs_atomic::encode_hex(&hasher.finalize());
+                    if total_written != expected.size || actual_sha != expected.sha256 {
+                        let _ = tokio::fs::remove_file(&tmp_path).await;
+                        return Err(TabliauError::InvalidFormat(format!(
+                            "intégrité invalide après téléchargement : {rel_path}"
+                        )));
+                    }
+                }
+                if let Err(err) = tokio::fs::rename(&tmp_path, &disk_path).await {
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    return Err(err.into());
+                }
+                Ok::<_, TabliauError>(())
+            })
+            .await
+            .map_err(|_| TabliauError::InvalidFormat("délai de download dépassé".to_string()))?
+        });
+    }
+    while let Some(res) = download_set.join_next().await {
+        res.map_err(|e| TabliauError::InvalidFormat(format!("tâche download : {e}")))??;
         downloaded += 1;
     }
 
     let mut deleted_remote = 0usize;
     for rel_path in &plan.to_delete_remote {
-        if !is_syncable_rel_path(rel_path) || !is_node_synced_at(vault.root(), rel_path) {
+        if !is_syncable_rel_path(rel_path)
+            || !is_node_synced_cached(vault.root(), rel_path, &mut sync_cache)
+        {
             continue;
         }
         let del_resp = attach_auth(client.delete(sync_file_url(base, rel_path)?), token)
